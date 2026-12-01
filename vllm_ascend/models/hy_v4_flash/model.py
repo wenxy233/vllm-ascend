@@ -8,9 +8,11 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import PPMissingLayer, copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4Model
 from vllm.models.hy_v4_flash.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -26,6 +28,11 @@ from .ihc import FlashHCHeadLayer, FlashHCLayer
 from .moe import AscendFlashMoE
 
 FLASHCOMM_950_PEER_BYTES = 768 * 1024
+
+
+def get_text_mrope_positions(input_tokens: list[int]) -> tuple[torch.Tensor, int]:
+    # All three HY4 position channels advance together for text.
+    return torch.arange(len(input_tokens), device="cpu").repeat(3, 1), 0
 
 
 def validate_runtime(vllm_config: VllmConfig) -> None:
@@ -419,7 +426,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
-class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
+class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM, SupportsMRoPE):
     supports_pp = True
     model_cls = AscendHYV4FlashModel
 
@@ -431,6 +438,11 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
         self.logits_processor.use_npu_fp32_head = (
             is_950() and transfer is not None and transfer.kv_role == "kv_consumer"
         )
+
+    def get_mrope_input_positions(
+        self, input_tokens: list[int], mm_features: list[MultiModalFeatureSpec]
+    ) -> tuple[torch.Tensor, int]:
+        return get_text_mrope_positions(input_tokens)
 
     def forward(
         self,

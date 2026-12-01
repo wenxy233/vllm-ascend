@@ -22,7 +22,7 @@ from vllm.transformers_utils.processors.hy_v4 import (
     HYV4VLProcessorKwargs,
 )
 
-from .model import AscendHYV4FlashForCausalLM, validate_runtime
+from .model import AscendHYV4FlashForCausalLM, get_text_mrope_positions, validate_runtime
 
 
 class HYV4FlashVLProcessingInfo(HYV4VLProcessingInfo):
@@ -96,8 +96,7 @@ class HYV4FlashVLForConditionalGeneration(HYV4VLForConditionalGeneration):
         mm_features: list[MultiModalFeatureSpec],
     ) -> tuple[torch.Tensor, int]:
         if not input_tokens or not mm_features:
-            # Text positions depend only on length in both PD roles.
-            return torch.arange(len(input_tokens)).repeat(3, 1), 0
+            return get_text_mrope_positions(input_tokens)
         return super().get_mrope_input_positions(input_tokens, mm_features)
 
     def load_weights(self, weights):

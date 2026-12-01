@@ -7,6 +7,7 @@ import torch
 from vllm import envs
 from vllm.config import CUDAGraphMode, KVTransferConfig, ParallelConfig, SpeculativeConfig
 from vllm.model_executor.models import utils as model_utils
+from vllm.model_executor.models.interfaces import SupportsMRoPE
 
 from vllm_ascend.models.hy_v4_flash import config as flash_config
 from vllm_ascend.models.hy_v4_flash import model
@@ -197,6 +198,16 @@ def test_pipeline_loads_target_embedding_for_local_draft(monkeypatch, rank, dfly
         assert not loaded and isinstance(stage.embed_tokens, model.PPMissingLayer)
     if rank == 0 or tied:
         assert stage.embed_tokens is backbone_embedding
+
+
+@pytest.mark.parametrize("tokens", [[], [7, 3, 7]])
+def test_text_model_provides_mrope_positions_to_runner(tokens):
+    text_model = model.AscendHYV4FlashForCausalLM.__new__(model.AscendHYV4FlashForCausalLM)
+    torch.nn.Module.__init__(text_model)
+    assert isinstance(text_model, SupportsMRoPE)
+    positions, delta = text_model.get_mrope_input_positions(tokens, [])
+    torch.testing.assert_close(positions, torch.arange(len(tokens)).expand(3, -1))
+    assert delta == 0
 
 
 def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch):
