@@ -21,6 +21,12 @@ entries:
   hardware:
   - 950DT
 - category: feature
+  text: Enabled eager pipeline parallelism for HY4 Flash DFly in standalone serving and MooncakeConnectorV2 pull Decode.
+    The last pipeline stage must own all target index and KV layers used by DFly.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: feature
   text: Enable hy4flash_dfly_dp_graph for supported local TP1/DP Draft graph capture with DFly and FULL_DECODE_ONLY. Draft
     input preparation remains outside the graph; other supported Decode fusions are selected automatically.
   model: hy4-flash

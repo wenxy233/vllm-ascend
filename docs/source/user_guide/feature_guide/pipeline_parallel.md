@@ -296,6 +296,7 @@ the model and hardware requirements in the relevant feature guide.
 | MTP | Supported. |
 | EAGLE3 | Supported only for MiniMax-M3 sparse models; the upstream restriction is lifted for these architectures. |
 | DFlash | Not supported. |
+| DFly | HY4 Flash supports eager PP when the last stage owns all target index and KV layers used by the drafter. See the [HY4 Flash guide](../../developer_guide/hy4_decode_integration.md#pipeline-parallelism-with-dfly). |
 | DSpark | Supported only for DeepSeek-V4 and GLM-5.2 MoE-DSA models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
@@ -311,7 +312,7 @@ the model and hardware requirements in the relevant feature guide.
 | Shared Expert DP | Supported. |
 | Quantization | Supported for all quantization methods available for the model and hardware, including W4A4, W4A8, and W8A8. |
 | Weight NZ | Supported. |
-| P/D disaggregation | Supported with PP on the Prefill node only; the Decode node must use `PP1`. |
+| P/D disaggregation | Prefill PP is supported. HY4 Flash also supports eager Decode PP with `MooncakeConnectorV2` in pull mode. `MooncakeConnectorV1` requires Decode `PP1`. |
 | Async scheduling | Supported. |
 | Sequence parallelism | Supported. |
 

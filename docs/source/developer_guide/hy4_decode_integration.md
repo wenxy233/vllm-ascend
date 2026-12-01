@@ -2,8 +2,8 @@
 
 HY4 Flash supports text and vision-language serving with Model Runner V2,
 BF16 execution, FP8 weights and FP8 KV on Ascend 950DT. DFly, prefix caching
-and Mooncake PD separation are supported. Dedicated Prefill also supports
-TP2/PP2 in eager mode; match its topology at both connector endpoints.
+and Mooncake PD separation are supported. Eager pipeline parallelism is
+available for dedicated Prefill, standalone serving and Mooncake pull Decode.
 
 ## Dependencies and launch
 
@@ -29,6 +29,38 @@ For native CPU Engram lookup, compile `engram_row_lookup_cpu.cpp` with
 `engram_row_lookup_cpu.so` beside its source before starting workers.
 An absent library retains host gather. CPU offload and DP shared tables
 remain controlled by `--engram-config`.
+
+## Pipeline parallelism with DFly
+
+For a standalone service, the following example runs the target across four
+950DTs. Each of the two stages uses TP2. The last stage runs the embedded
+DFly drafter with the same TP group and loads its own target input embedding.
+
+```bash
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve tencent/Hy4-flash-FP8 \
+  --tensor-parallel-size 2 --pipeline-parallel-size 2 --enable-expert-parallel \
+  --enforce-eager --kv-cache-dtype fp8 --max-model-len 2048 \
+  --engram-config '{"cpu_offload":true}' \
+  --additional-config '{"enable_fused_mc2":0,"enable_mlapo":false,"enable_flashcomm1":false}' \
+  --speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+```
+
+DFly reads target index snapshots and packed KV on the last stage. For the
+42-layer checkpoint, these are zero-based layers 25, 29, 33, 37 and 41.
+The default PP2 partition places all five in `[21, 42)`. A custom
+`VLLM_PP_LAYER_PARTITION=25,17` also works. A partition such as `26,16`
+fails configuration because layer 25 belongs to the first stage. Only target
+decoder layers count toward the partition. PP requires eager iHC, PCP1, DCP1
+and sequence-parallel MoE disabled.
+
+For separate services, use the same Decode options on dedicated D devices
+and add `MooncakeConnectorV2` with `kv_role=kv_consumer` in whole-request
+pull mode. Configure P as `kv_producer` with speculative decoding disabled.
+P and D may partition layers differently. For example, P can use TP4/PP1
+and D TP2/PP2 with DP1 on each side. Set each endpoint's visible devices,
+actual parallel sizes, engine ID, KV port and HIXL resource directory for
+that deployment. Both services need the same checkpoint, block size and KV
+dtype. Each Decode stage pulls the pages for its local layers.
 
 ## Optimization controls
 
@@ -74,6 +106,14 @@ Run `tests/ut/models/test_hy_v4_flash*.py` with the paired runtime. Kernel
 preparation tests use `TRITON_INTERPRET=1`. Run the hardware regression
 `tests/e2e/nightly/single_node/ops/singlecard_ops/test_hy4_decode_c8.py` on an
 available NPU. Component checks do not establish full-model accuracy or speed.
+
+On four 950DTs, run
+`tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py::test_hy4_flash_dfly_pp_matches_target_tokens`.
+It compares greedy output IDs against target-only PP2 and checks that DFly
+proposed and accepted tokens. For a PD run, repeat the same prompts through
+the proxy and check that Decode matched external KV pages before comparing
+token IDs. Include a prompt longer than the sliding window to exercise both
+full and sliding cache groups.
 
 Use AISBench for real-model validation and retain its original result files.
 Use the official chat prompt/template for AIME and GPQA. For pure Prefill,

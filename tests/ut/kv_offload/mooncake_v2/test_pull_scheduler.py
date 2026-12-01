@@ -11,8 +11,10 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.sampling_params import SamplingParams
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
@@ -742,6 +744,32 @@ def test_update_connector_output_routes_worker_completion_and_scheduler_ack(fail
     scheduler._recving_thread.add_request.assert_called_once_with("10.0.0.1", 6000, "request-p")
     assert output.finished_sending == {"request-p"}
     assert scheduler._reqs_need_send == {}
+
+
+def test_decode_pp_ack_waits_for_all_stage_workers() -> None:
+    scheduler = make_pull_scheduler()
+    remote = ("10.0.0.1", 6000, "request-p")
+    scheduler._reqs_recv_info["request-d"] = remote
+    scheduler._recving_thread = MagicMock()
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    aggregator = KVOutputAggregator.from_connector(connector, world_size=4)
+
+    # TP2 x PP2. The second PP stage finishes pulling one scheduler step later.
+    for ready in ([True, True, False, False], [False, False, True, True]):
+        outputs = [
+            ModelRunnerOutput(
+                req_ids=[],
+                req_id_to_index={},
+                kv_connector_output=KVConnectorOutput(finished_recving={"request-d"} if finished else None),
+            )
+            for finished in ready
+        ]
+        result = aggregator.aggregate(outputs)
+        assert result is not None and result.kv_connector_output is not None
+        scheduler.update_connector_output(result.kv_connector_output)
+        if ready[0]:
+            scheduler._recving_thread.add_request.assert_not_called()
+    scheduler._recving_thread.add_request.assert_called_once_with(*remote)
 
 
 class _StopLoop(BaseException):

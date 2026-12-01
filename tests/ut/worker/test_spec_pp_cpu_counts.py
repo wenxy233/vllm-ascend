@@ -50,8 +50,11 @@ def runner_cls(mamba_state_cls):
         events: list[str]
         num_computed_tokens_cpu: torch.Tensor
 
-        def postprocess_sampled(self, idx_mapping, sampled_tokens, num_sampled, num_rejected, query_start_loc=None):
+        def postprocess_sampled(
+            self, idx_mapping, sampled_tokens, num_sampled, num_rejected, query_start_loc=None, draft_tokens=None
+        ):
             self.last_idx_mapping = idx_mapping
+            self.last_draft_tokens = draft_tokens
             self.device_count -= num_rejected
             self.events.append("reject")
 
@@ -76,6 +79,8 @@ def runner_cls(mamba_state_cls):
 @pytest.mark.parametrize(
     "architecture,enabled",
     [
+        ("HYV4FlashForCausalLM", True),
+        ("HYV4FlashVLForConditionalGeneration", True),
         ("KimiLinearForCausalLM", True),
         ("KimiK3ForCausalLM", True),
         ("KimiK3ForConditionalGeneration", True),
@@ -92,7 +97,7 @@ def test_exact_counts_after_rejection_or_chunk(
 ):
     runner = runner_cls.__new__(runner_cls)
     runner.use_pp = use_pp
-    runner.is_last_pp_rank = False
+    runner.is_last_pp_rank = not use_pp or owns_speculator
     runner.model_state = object()
     runner.num_speculative_steps = steps
     runner.model_config = SimpleNamespace(
@@ -114,7 +119,9 @@ def test_exact_counts_after_rejection_or_chunk(
     if prefill_chunk:
         runner.postprocess_num_computed_tokens(SimpleNamespace(num_scheduled_tokens=8))
     else:
-        runner.postprocess_sampled(None, None, 2, 2)
+        drafts = torch.arange(steps) if use_pp and steps and not owns_speculator else None
+        runner.postprocess_sampled(None, None, 2, 2, draft_tokens=drafts)
+        assert runner.last_draft_tokens is drafts
     scheduler = SimpleNamespace(
         num_scheduled_tokens={"cached": 4, "new": 8},
         scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"]),

@@ -7,7 +7,8 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.models.utils import copy_pp_buffers, is_pp_missing_parameter
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.models.utils import PPMissingLayer, copy_pp_buffers, is_pp_missing_parameter
 from vllm.models.hy_v4.nvidia.model import HYV4Model
 from vllm.models.hy_v4_flash.model import HYV4FlashDecoderLayer, HYV4FlashForCausalLM, HYV4FlashModel
 from vllm.sequence import IntermediateTensors
@@ -32,17 +33,15 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     config = model.hf_text_config
     config.validate_flash_config()
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size > 1 and not (
-        model.enforce_eager
-        and uses_prefill_ops(vllm_config)
-        and config.enable_ihc
-        and vllm_config.speculative_config is None
-        and not parallel.use_sequence_parallel_moe
-    ):
-        raise ValueError(
-            "HYV4 Flash Ascend pipeline parallelism requires eager iHC prefill "
-            "with speculative decoding and sequence-parallel MoE disabled"
-        )
+    spec = vllm_config.speculative_config
+    transfer = vllm_config.kv_transfer_config
+    if parallel.pipeline_parallel_size > 1:
+        if not model.enforce_eager or not config.enable_ihc or parallel.use_sequence_parallel_moe:
+            raise ValueError("HYV4 Flash Ascend PP requires eager iHC with sequence-parallel MoE disabled")
+        if transfer is not None and transfer.kv_role == "kv_both":
+            raise ValueError("HYV4 Flash Ascend PP requires separate KV producer and consumer roles")
+        if uses_prefill_ops(vllm_config) and spec is not None:
+            raise ValueError("HYV4 Flash Ascend PP on a KV producer requires speculative decoding to be disabled")
     for field in (
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
@@ -67,12 +66,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         raise ValueError("HYV4 Flash Ascend accepts BF16 or native block-wise FP8 checkpoints")
     if get_ascend_config().enable_fused_mc2:
         raise ValueError("HYV4 Flash Ascend requires fused MC2 disabled")
-    spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "custom_method", None) != METHOD:
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
     # Packed cache pages include IndexPool and position state. Mooncake V2 pull
     # copies these replicated MLA pages whole, including across unequal TP sizes.
-    transfer = vllm_config.kv_transfer_config
     if transfer is not None and (
         transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
     ):
@@ -195,15 +192,18 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         else:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.pipeline_parallel = pipeline_parallel
+        self.uses_dfly = vllm_config.speculative_config is not None
         self.engram_hash_indices = {
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids or ())
             if self.start_layer <= layer_id - 1 < self.end_layer
         }
         if pipeline_parallel:
+            if self.uses_dfly and get_pp_group().is_last_rank and isinstance(self.embed_tokens, PPMissingLayer):
+                # DFly embeds anchor and correction tokens on the stage that samples them.
+                self.embed_tokens = VocabParallelEmbedding(self.config.vocab_size, self.config.hidden_size)
             self._init_stage_engram(vllm_config, prefix)
         self._bind_layer_metadata()
-        self.uses_dfly = vllm_config.speculative_config is not None
         self._engram_prefetch_stream = None
         if self.engram_hash is not None:
             self.engram_hash.use_fused_prefill = is_950() and uses_prefill_ops(vllm_config)
