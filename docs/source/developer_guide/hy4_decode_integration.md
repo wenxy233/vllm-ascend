@@ -32,17 +32,29 @@ remain controlled by `--engram-config`.
 
 ## Pipeline parallelism with DFly
 
-For a standalone service, the following example runs the target across four
-950DTs. Each of the two stages uses TP2. The last stage runs the embedded
-DFly drafter with the same TP group and loads its own target input embedding.
+Run this Bash setup in each service terminal in the prepared 950DT environment.
+Set `MODEL` to the same checkpoint for every service.
 
 ```bash
-VLLM_USE_V2_MODEL_RUNNER=1 vllm serve tencent/Hy4-flash-FP8 \
-  --tensor-parallel-size 2 --pipeline-parallel-size 2 --enable-expert-parallel \
-  --enforce-eager --kv-cache-dtype fp8 --max-model-len 2048 \
-  --engram-config '{"cpu_offload":true}' \
-  --additional-config '{"enable_fused_mc2":0,"enable_mlapo":false,"enable_flashcomm1":false}' \
-  --speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+MODEL=tencent/Hy4-flash-FP8
+common=(--served-model-name hy4-flash --trust-remote-code --distributed-executor-backend mp
+        --dtype bfloat16 --enforce-eager --enable-expert-parallel --enable-chunked-prefill --enable-prefix-caching
+        --kv-cache-dtype fp8 --block-size 64 --max-model-len 2048
+        --max-num-seqs 2 --max-num-batched-tokens 256
+        --engram-config '{"cpu_offload":true}'
+        --additional-config '{"enable_fused_mc2":0,"enable_mlapo":false,"enable_flashcomm1":false}')
+dfly=(--speculative-config '{"method":"dfly","num_speculative_tokens":5}')
+```
+
+### Standalone serving on four devices
+
+Each target stage uses TP2. The last stage loads the target input embedding
+and runs DFly with the same TP group. Omit `"${dfly[@]}"` for target-only PP2.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 vllm serve "$MODEL" "${common[@]}" \
+  --tensor-parallel-size 2 --pipeline-parallel-size 2 "${dfly[@]}"
 ```
 
 DFly reads target index snapshots and packed KV on the last stage. For the
@@ -53,14 +65,34 @@ fails configuration because layer 25 belongs to the first stage. Only target
 decoder layers count toward the partition. PP requires eager iHC, PCP1, DCP1
 and sequence-parallel MoE disabled.
 
-For separate services, use the same Decode options on dedicated D devices
-and add `MooncakeConnectorV2` with `kv_role=kv_consumer` in whole-request
-pull mode. Configure P as `kv_producer` with speculative decoding disabled.
-P and D may partition layers differently. For example, P can use TP4/PP1
-and D TP2/PP2 with DP1 on each side. Set each endpoint's visible devices,
-actual parallel sizes, engine ID, KV port and HIXL resource directory for
-that deployment. Both services need the same checkpoint, block size and KV
-dtype. Each Decode stage pulls the pages for its local layers.
+### Mooncake pull with Decode PP
+
+On one eight-device host, start one TP4/PP1 Prefill service and one TP2/PP2
+Decode service. Both use DP1, PCP1 and DCP1. Replace each HIXL directory with
+the path containing the transport descriptors for that endpoint's devices.
+
+In the Prefill terminal, start the KV producer on devices 0–3.
+
+```bash
+p_kv='{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","engine_id":"hy4-p","kv_port":30000,
+       "kv_connector_extra_config":{"use_layerwise":false,"ascend_local_comm_res_path":"/path/to/p-resources",
+       "prefill":{"tp_size":4,"pp_size":1,"dp_size":1},"decode":{"tp_size":2,"pp_size":2,"dp_size":1}}}'
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 HCCL_IF_BASE_PORT=47500 vllm serve "$MODEL" "${common[@]}" \
+  --tensor-parallel-size 4 --pipeline-parallel-size 1 --port 8100 --kv-transfer-config "$p_kv"
+```
+
+In the Decode terminal, start the KV consumer on devices 4–7. Each stage
+pulls whole pages for its local layers. The last stage runs DFly.
+
+```bash
+d_kv='{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","engine_id":"hy4-d","kv_port":30100,
+       "kv_connector_extra_config":{"use_layerwise":false,"ascend_local_comm_res_path":"/path/to/d-resources",
+       "prefill":{"tp_size":4,"pp_size":1,"dp_size":1},"decode":{"tp_size":2,"pp_size":2,"dp_size":1}}}'
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 HCCL_IF_BASE_PORT=47600 vllm serve "$MODEL" "${common[@]}" \
+  --tensor-parallel-size 2 --pipeline-parallel-size 2 --port 8200 --kv-transfer-config "$d_kv" "${dfly[@]}"
+```
+
+Route the PD proxy to Prefill port 8100 and Decode port 8200 on this host.
 
 ## Optimization controls
 
@@ -110,10 +142,12 @@ available NPU. Component checks do not establish full-model accuracy or speed.
 On four 950DTs, run
 `tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py::test_hy4_flash_dfly_pp_matches_target_tokens`.
 It compares greedy output IDs against target-only PP2 and checks that DFly
-proposed and accepted tokens. For a PD run, repeat the same prompts through
-the proxy and check that Decode matched external KV pages before comparing
-token IDs. Include a prompt longer than the sliding window to exercise both
-full and sliding cache groups.
+proposed and accepted tokens. For PD, send a fresh short prompt and a fresh
+prompt longer than the 512-token sliding window through the proxy. With
+Decode otherwise idle, read `vllm:external_prefix_cache_hits_total` on its
+`/metrics` endpoint before and after each request. Wait for the next stats
+update and verify a positive delta in hit tokens for each prompt. Compare
+the greedy output IDs with standalone target-only PP2 for the same inputs.
 
 Use AISBench for real-model validation and retain its original result files.
 Use the official chat prompt/template for AIME and GPQA. For pure Prefill,

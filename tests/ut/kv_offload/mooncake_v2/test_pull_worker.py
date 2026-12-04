@@ -1528,11 +1528,50 @@ def test_flash_pull_preserves_complete_packed_rows(spec_cls, local_tp, local_ran
             dst,
             lengths,
         )
+        assert src == [consumer[1].data_ptr()]
+        assert dst == [producers[remote_rank][2].data_ptr()]
         assert lengths == [page_bytes]
         for local_ptr, remote_ptr, length in zip(src, dst, lengths):
             ctypes.memmove(local_ptr, remote_ptr, length)
         torch.testing.assert_close(consumer[1], producers[remote_rank][2], atol=0, rtol=0)
         assert consumer[0].count_nonzero() == consumer[2].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("spec_cls,first_page", [(MLAAttentionSpec, 0), (SlidingWindowMLASpec, 1)])
+def test_flash_pull_selects_required_packed_pages(spec_cls, first_page) -> None:
+    sliding = {"sliding_window": 512} if spec_cls is SlidingWindowMLASpec else {}
+    spec = spec_cls(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        cache_dtype_str=PACKED_CACHE_FORMAT,
+        **sliding,
+    )
+    # A 528-token prompt fills 33 pages. Only the last 32 are in the sliding window.
+    local_pages = list(range(100, 133))
+    remote_pages = list(range(200, 233))
+    thread = make_thread(kv_cache_specs=[spec])
+    transfers = thread._compute_group_block_ids(
+        request_id="flash",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        spec_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=local_pages,
+        local_full_group_block_ids=local_pages,
+        remote_group_block_ids=remote_pages,
+        local_num_prompt_tokens=528,
+        remote_num_prompt_tokens=528,
+        num_computed_tokens=0,
+        local_block_size_scale=1,
+        remote_block_size_scale=1,
+        spec=spec,
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert transfers == [(0, local_pages[first_page:], remote_pages[first_page:])]
 
 
 @pytest.mark.parametrize("spec_cls", [MLAAttentionSpec, HiddenStateCacheSpec])

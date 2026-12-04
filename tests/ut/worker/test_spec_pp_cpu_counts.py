@@ -118,10 +118,13 @@ def test_exact_counts_after_rejection_or_chunk(
     runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(2, dtype=torch.int32))
     if prefill_chunk:
         runner.postprocess_num_computed_tokens(SimpleNamespace(num_scheduled_tokens=8))
+        expected_device_count = 27  # 19 computed + 8 scheduled
     else:
-        drafts = torch.arange(steps) if use_pp and steps and not owns_speculator else None
-        runner.postprocess_sampled(None, None, 2, 2, draft_tokens=drafts)
+        drafts = torch.arange(steps).reshape(1, steps) if use_pp and steps and not owns_speculator else None
+        runner.postprocess_sampled(None, None, num_sampled=3, num_rejected=1, draft_tokens=drafts)
         assert runner.last_draft_tokens is drafts
+        expected_device_count = 18  # 19 computed - 1 rejected
+    assert runner.device_count == expected_device_count
     scheduler = SimpleNamespace(
         num_scheduled_tokens={"cached": 4, "new": 8},
         scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"]),
@@ -135,7 +138,7 @@ def test_exact_counts_after_rejection_or_chunk(
     if needs_sync:
         expected_events.append("wait")
     assert runner.events == expected_events
-    count = runner.device_count if copies and needs_sync else 35
+    count = expected_device_count if copies and needs_sync else 35
     assert runner.req_states.num_computed_tokens_cpu.tolist() == [count, 128]
     assert runner.input_buffers.seq_lens_cpu.tolist() == [count + 4, 136]
 

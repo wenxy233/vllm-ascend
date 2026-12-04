@@ -108,6 +108,7 @@ def test_pipeline_rejects_unsupported_execution_modes(flash_runtime, unsupported
         (1, None, DFLY_SOURCES, DFLY_SOURCES, None),
         (2, None, DFLY_SOURCES, DFLY_SOURCES, None),
         (2, "25,17", DFLY_SOURCES, DFLY_SOURCES, None),
+        (2, "25,17", 29, [41, 25], None),
         (3, "12,13,17", DFLY_SOURCES, DFLY_SOURCES, None),
         (2, "26,16", 25, [29], 25),
         (2, "26,16", 29, [25], 25),
@@ -152,10 +153,14 @@ def test_dfly_requires_local_index_and_kv_sources(monkeypatch, pp, partition, in
         with pytest.raises(ValueError, match=rf"last PP stage.*Off-stage layers: \[{off_stage}\]"):
             flash_config.FlashDFlyConfig.configure(spec)
     else:
+        expected_indices = [index_layers] * len(kv_layers) if isinstance(index_layers, int) else list(index_layers)
+        expected_kv_layers = list(kv_layers)
         flash_config.FlashDFlyConfig.configure(spec)
         assert spec.draft_parallel_config.pipeline_parallel_size == 1
         assert spec.draft_parallel_config.tensor_parallel_size == 2
-        assert spec.draft_model_config.hf_text_config.target_index_layer == index_layers
+        draft_config = spec.draft_model_config.hf_text_config
+        assert draft_config.target_index_layer == expected_indices
+        assert draft_config.target_kv_layers == expected_kv_layers
 
 
 @pytest.mark.parametrize(
@@ -205,8 +210,9 @@ def test_text_model_provides_mrope_positions_to_runner(tokens):
     text_model = model.AscendHYV4FlashForCausalLM.__new__(model.AscendHYV4FlashForCausalLM)
     torch.nn.Module.__init__(text_model)
     assert isinstance(text_model, SupportsMRoPE)
-    positions, delta = text_model.get_mrope_input_positions(tokens, [])
-    torch.testing.assert_close(positions, torch.arange(len(tokens)).expand(3, -1))
+    with torch.device("meta"):
+        positions, delta = text_model.get_mrope_input_positions(tokens, [])
+    torch.testing.assert_close(positions, torch.arange(len(tokens), device="cpu").expand(3, -1))
     assert delta == 0
 
 

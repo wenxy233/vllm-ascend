@@ -746,7 +746,7 @@ def test_update_connector_output_routes_worker_completion_and_scheduler_ack(fail
     assert scheduler._reqs_need_send == {}
 
 
-def test_decode_pp_ack_waits_for_all_stage_workers() -> None:
+def test_decode_pp_queues_completion_after_all_stage_workers() -> None:
     scheduler = make_pull_scheduler()
     remote = ("10.0.0.1", 6000, "request-p")
     scheduler._reqs_recv_info["request-d"] = remote
@@ -754,21 +754,22 @@ def test_decode_pp_ack_waits_for_all_stage_workers() -> None:
     connector = MooncakePullConnector.__new__(MooncakePullConnector)
     aggregator = KVOutputAggregator.from_connector(connector, world_size=4)
 
-    # TP2 x PP2. The second PP stage finishes pulling one scheduler step later.
-    for ready in ([True, True, False, False], [False, False, True, True]):
+    # TP2 x PP2. The two workers on the second stage finish in separate steps.
+    for finished_ranks, expected_calls in [((0, 1), 0), ((2,), 0), ((3,), 1)]:
         outputs = [
             ModelRunnerOutput(
                 req_ids=[],
                 req_id_to_index={},
-                kv_connector_output=KVConnectorOutput(finished_recving={"request-d"} if finished else None),
+                kv_connector_output=KVConnectorOutput(
+                    finished_recving={"request-d"} if rank in finished_ranks else None
+                ),
             )
-            for finished in ready
+            for rank in range(4)
         ]
         result = aggregator.aggregate(outputs)
         assert result is not None and result.kv_connector_output is not None
         scheduler.update_connector_output(result.kv_connector_output)
-        if ready[0]:
-            scheduler._recving_thread.add_request.assert_not_called()
+        assert scheduler._recving_thread.add_request.call_count == expected_calls
     scheduler._recving_thread.add_request.assert_called_once_with(*remote)
 
 

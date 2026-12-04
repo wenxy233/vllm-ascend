@@ -31,7 +31,7 @@ FLASHCOMM_950_PEER_BYTES = 768 * 1024
 
 
 def get_text_mrope_positions(input_tokens: list[int]) -> tuple[torch.Tensor, int]:
-    # All three HY4 position channels advance together for text.
+    # Prefill and Decode use the same zero-based text positions on all three M-RoPE channels.
     return torch.arange(len(input_tokens), device="cpu").repeat(3, 1), 0
 
 
