@@ -21,7 +21,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
 from .attention import AscendHYV4FlashAttention, FlashAttentionBackend
-from .config import METHOD, uses_prefill_ops
+from .config import METHOD, uses_npu_fp32_head, uses_prefill_ops
 from .engram import FlashEngram, FlashNgramHashState
 from .engram_ops import PrefetchedEngramRows
 from .ihc import FlashHCHeadLayer, FlashHCLayer
@@ -434,10 +434,7 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM, SupportsMRoPE):
         validate_runtime(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._pack_prefill_engram_weights = uses_prefill_ops(vllm_config)
-        transfer = vllm_config.kv_transfer_config
-        self.logits_processor.use_npu_fp32_head = (
-            is_950() and transfer is not None and transfer.kv_role == "kv_consumer"
-        )
+        self.logits_processor.use_npu_fp32_head = uses_npu_fp32_head(vllm_config)
 
     def get_mrope_input_positions(
         self, input_tokens: list[int], mm_features: list[MultiModalFeatureSpec]

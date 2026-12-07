@@ -36,6 +36,12 @@ entries:
   hardware:
   - 950DT
 - category: bugfix
+  text: Reduce device memory use during standalone HY4 Flash generation on Ascend 950DT by reusing Decode hash graphs and
+    avoiding temporary FP32 copies of BF16 vocabulary weights.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: bugfix
   text: Retain FP32 HY4 Flash C8 dequantization before the native attention input conversion, rounded MoE expert sums, and
     IndexPool position encoding and complete short-context history during batched Decode.
   model: hy4-flash

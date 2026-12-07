@@ -15,6 +15,16 @@ from vllm_ascend.models.hy_v4_flash import model
 DFLY_SOURCES = [25, 29, 33, 37, 41]
 
 
+@pytest.mark.parametrize("on_950", [False, True])
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_producer", "kv_both"])
+def test_fp32_head_serving_roles(monkeypatch, role, on_950):
+    monkeypatch.setattr(flash_config, "is_950", lambda: on_950)
+    transfer = None if role is None else SimpleNamespace(kv_role=role)
+    assert flash_config.uses_npu_fp32_head(SimpleNamespace(kv_transfer_config=transfer)) == (
+        on_950 and role in (None, "kv_consumer")
+    )
+
+
 @pytest.fixture
 def flash_runtime(monkeypatch):
     text = SimpleNamespace(

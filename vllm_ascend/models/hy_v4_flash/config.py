@@ -12,6 +12,12 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculato
 from vllm_ascend.device.device_config import is_950
 
 
+def uses_npu_fp32_head(vllm_config) -> bool:
+    """Avoid expanding BF16 vocabulary weights on standalone and dedicated Decode instances."""
+    transfer = vllm_config.kv_transfer_config
+    return is_950() and (transfer is None or transfer.kv_role == "kv_consumer")
+
+
 def uses_prefill_ops(vllm_config) -> bool:
     """Select the optimized operator family for dedicated Prefill instances."""
     transfer = vllm_config.kv_transfer_config
