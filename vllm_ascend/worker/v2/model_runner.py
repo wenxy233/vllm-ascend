@@ -191,8 +191,9 @@ class NPUModelRunner(GPUModelRunner):
                 assert broadcast_group is not None
                 self.pp_handler.broadcast_group = broadcast_group
                 torch.distributed.destroy_process_group(old_broadcast_group)
-        # These attention backends read exact host lengths after rejection on every PP stage.
-        # TODO: Remove this sync once their metadata builders use device lengths.
+        # These FIA models need post-rejection host counts on every PP stage.
+        # TODO: Remove this extra PP sync when FIA and its metadata builders
+        # use device lengths instead of exact CPU lengths.
         self.sync_spec_pp_cpu_counts = (
             self.use_pp
             and self.num_speculative_steps > 0

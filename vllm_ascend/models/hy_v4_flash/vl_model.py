@@ -96,6 +96,7 @@ class HYV4FlashVLForConditionalGeneration(HYV4VLForConditionalGeneration):
         mm_features: list[MultiModalFeatureSpec],
     ) -> tuple[torch.Tensor, int]:
         if not input_tokens or not mm_features:
+            # Text positions depend only on length in both PD roles.
             return get_text_mrope_positions(input_tokens)
         return super().get_mrope_input_positions(input_tokens, mm_features)
 

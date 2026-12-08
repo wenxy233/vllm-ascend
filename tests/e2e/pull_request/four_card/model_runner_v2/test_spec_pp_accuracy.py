@@ -17,11 +17,14 @@
 # Adapted from tests/e2e/pull_request/eight_card/model_runner_v2/test_spec_pp_accuracy.py
 #
 
-"""Speculative decoding accuracy with TP2 and PP2 on four NPUs.
+"""DeepSeek-V4 DSpark and HY4 Flash DFly speculative decoding accuracy on TP2xPP2 with four NPUs.
 
-The full-layer DeepSeek-V4 DSpark W4A8 checkpoint is ~168 GiB and needs
-four cards. Its greedy GSM8K answer and speculative counters follow the
-eight-card regression. HY4 Flash compares greedy IDs with target-only PP2.
+The DeepSeek test is the four-card variant of tests/e2e/pull_request/eight_card/model_runner_v2/
+test_spec_pp_accuracy.py: the model runs full-layer (no hf_overrides) with
+tensor_parallel_size=2 and pipeline_parallel_size=2. The W4A8 checkpoint is
+~168 GiB, so two cards cannot hold it even without a KV cache. Greedy GSM8K
+output and speculative counters are verified the same way as the eight-card
+case.
 """
 
 from __future__ import annotations
