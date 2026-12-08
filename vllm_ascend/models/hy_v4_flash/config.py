@@ -4,11 +4,18 @@
 
 from copy import copy, deepcopy
 
+from vllm.distributed.utils import get_pp_indices
 from vllm.models.hy_v4_flash.configs import SPARSE_ATTENTION
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculatorConfig
 
 from vllm_ascend.device.device_config import is_950
+
+
+def uses_npu_fp32_head(vllm_config) -> bool:
+    """Avoid expanding BF16 vocabulary weights on standalone and dedicated Decode instances."""
+    transfer = vllm_config.kv_transfer_config
+    return is_950() and (transfer is None or transfer.kv_role == "kv_consumer")
 
 
 def uses_prefill_ops(vllm_config) -> bool:
@@ -81,6 +88,16 @@ class FlashDFlyConfig(DraftModelSpeculatorConfig):
             setattr(config, field, indices)
         if len(set(config.target_kv_layers)) != layers:
             raise ValueError("DFly requires distinct target KV layers")
+        pp_size = spec.target_parallel_config.pipeline_parallel_size
+        if pp_size > 1:
+            start, end = get_pp_indices(config.num_hidden_layers, pp_size - 1, pp_size)
+            sources = set(config.target_index_layer) | set(config.target_kv_layers)
+            missing = sorted(sources.difference(range(start, end)))
+            if missing:
+                raise ValueError(
+                    f"DFly target index and KV layers must belong to the last PP stage [{start}, {end}). "
+                    f"Off-stage layers: {missing}"
+                )
         ropes = [config.rope_for_layer(i) for i in config.target_index_layer + config.target_kv_layers]
         if any(rope != ropes[0] for rope in ropes):
             raise ValueError("DFly target layers must use the same RoPE")

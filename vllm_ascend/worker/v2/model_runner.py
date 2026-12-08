@@ -199,6 +199,8 @@ class NPUModelRunner(GPUModelRunner):
             and self.num_speculative_steps > 0
             and self.model_config.architecture
             in (
+                "HYV4FlashForCausalLM",
+                "HYV4FlashVLForConditionalGeneration",
                 "KimiLinearForCausalLM",
                 "KimiK3ForCausalLM",
                 "KimiK3ForConditionalGeneration",

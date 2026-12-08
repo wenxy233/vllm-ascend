@@ -21,8 +21,23 @@ entries:
   hardware:
   - 950DT
 - category: feature
+  text: >-
+    On Ascend 950DT, HY4 Flash supports eager pipeline parallelism in standalone serving and whole-request MooncakeConnectorV2
+    pull Decode. The default is one pipeline stage. Use `--enforce-eager --pipeline-parallel-size 2` for two stages.
+    To add DFly, set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` and keep all target layers
+    that provide index snapshots or KV for DFly on the last stage.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: feature
   text: Enable hy4flash_dfly_dp_graph for supported local TP1/DP Draft graph capture with DFly and FULL_DECODE_ONLY. Draft
     input preparation remains outside the graph; other supported Decode fusions are selected automatically.
+  model: hy4-flash
+  hardware:
+  - 950DT
+- category: bugfix
+  text: Reduce device memory use during standalone HY4 Flash generation on Ascend 950DT by reusing Decode hash graphs and
+    avoiding temporary FP32 copies of BF16 vocabulary weights.
   model: hy4-flash
   hardware:
   - 950DT
