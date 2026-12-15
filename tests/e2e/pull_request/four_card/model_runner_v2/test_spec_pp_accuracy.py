@@ -17,9 +17,9 @@
 # Adapted from tests/e2e/pull_request/eight_card/model_runner_v2/test_spec_pp_accuracy.py
 #
 
-"""DeepSeek-V4 DSpark speculative decoding accuracy on TP2xPP2 with four NPUs.
+"""DeepSeek-V4 DSpark and HY4 Flash DFly speculative decoding accuracy on TP2xPP2 with four NPUs.
 
-Four-card variant of tests/e2e/pull_request/eight_card/model_runner_v2/
+The DeepSeek test is the four-card variant of tests/e2e/pull_request/eight_card/model_runner_v2/
 test_spec_pp_accuracy.py: the model runs full-layer (no hf_overrides) with
 tensor_parallel_size=2 and pipeline_parallel_size=2. The W4A8 checkpoint is
 ~168 GiB, so two cards cannot hold it even without a KV cache. Greedy GSM8K
@@ -34,14 +34,17 @@ from unittest.mock import patch
 
 import pytest
 import regex as re
+from vllm import SamplingParams
 from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+from vllm_ascend.device.device_config import is_950
 
 DEEPSEEK_V4_MODEL = os.environ.get(
     "DEEPSEEK_V4_DSPARK_MODEL_PATH",
     "UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test",
 )
+HY4_FLASH_MODEL = "tencent/Hy4-flash-FP8"
 
 GSM8K_PROMPT = (
     'Answer the following question. The last line of the response should follow this format: "answer:$ANSWER" '
@@ -62,12 +65,7 @@ def _extract_answer(text: str) -> str:
     return normalized
 
 
-def _assert_speculative_accuracy(outputs, metrics) -> None:
-    assert len(outputs) == 1
-    output_ids, output_text = outputs[0]
-    assert output_ids and output_text
-    assert _extract_answer(output_text) == GSM8K_ANSWER, output_text
-
+def _assert_speculative_activity(metrics) -> None:
     num_drafts = 0
     num_accepted = 0
     for metric in metrics:
@@ -134,4 +132,53 @@ def test_deepseek_v4_dspark_pp_accuracy() -> None:
         outputs = runner.generate_greedy([GSM8K_PROMPT], max_tokens=512)
         metrics = runner.model.get_metrics()
 
-    _assert_speculative_accuracy(outputs, metrics)
+    assert len(outputs) == 1
+    output_ids, output_text = outputs[0]
+    assert output_ids and output_text
+    assert _extract_answer(output_text) == GSM8K_ANSWER, output_text
+    _assert_speculative_activity(metrics)
+
+
+@pytest.mark.e2e_model(HY4_FLASH_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="moe",
+    feature="spec_decode",
+    parallel="PP,TP,EP",
+    deploy="pd_mix",
+    hardware="A5",
+    quantization="FP8",
+    graph_mode="eager",
+)
+@pytest.mark.skipif(not is_950(), reason="HY4 Flash FP8 requires Ascend 950")
+@patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1", "VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_hy4_flash_dfly_pp_matches_target_tokens() -> None:
+    prompts = ["Count from 1 to 20: 1, 2, 3,", "List the days of the week in order: Monday,"]
+    params = SamplingParams(temperature=0.0, max_tokens=24, ignore_eos=True)
+    outputs = []
+    for spec in (None, {"method": "dfly", "num_speculative_tokens": 5}):
+        with VllmRunner(
+            HY4_FLASH_MODEL,
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            enable_expert_parallel=True,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            kv_cache_dtype="fp8",
+            block_size=64,
+            max_model_len=2048,
+            max_num_seqs=2,
+            max_num_batched_tokens=256,
+            enforce_eager=True,
+            disable_log_stats=False,
+            engram_config={"cpu_offload": True},
+            additional_config={"enable_mlapo": False, "enable_fused_mc2": 0, "enable_flashcomm1": False},
+            speculative_config=spec,
+        ) as runner:
+            requests = runner.model.generate(prompts, params)
+            outputs.append([list(request.outputs[0].token_ids) for request in requests])
+            if spec is not None:
+                _assert_speculative_activity(runner.model.get_metrics())
+    assert len(outputs[0]) == len(prompts)
+    assert all(len(ids) == params.max_tokens for ids in outputs[0])
+    assert outputs[1] == outputs[0]
