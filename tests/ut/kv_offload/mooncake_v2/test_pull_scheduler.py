@@ -11,8 +11,10 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.sampling_params import SamplingParams
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
@@ -742,6 +744,33 @@ def test_update_connector_output_routes_worker_completion_and_scheduler_ack(fail
     scheduler._recving_thread.add_request.assert_called_once_with("10.0.0.1", 6000, "request-p")
     assert output.finished_sending == {"request-p"}
     assert scheduler._reqs_need_send == {}
+
+
+def test_decode_pp_queues_completion_after_all_stage_workers() -> None:
+    scheduler = make_pull_scheduler()
+    remote = ("10.0.0.1", 6000, "request-p")
+    scheduler._reqs_recv_info["request-d"] = remote
+    scheduler._recving_thread = MagicMock()
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    aggregator = KVOutputAggregator.from_connector(connector, world_size=4)
+
+    # TP2 x PP2. The two workers on the second stage finish in separate steps.
+    for finished_ranks, expected_calls in [((0, 1), 0), ((2,), 0), ((3,), 1)]:
+        outputs = [
+            ModelRunnerOutput(
+                req_ids=[],
+                req_id_to_index={},
+                kv_connector_output=KVConnectorOutput(
+                    finished_recving={"request-d"} if rank in finished_ranks else None
+                ),
+            )
+            for rank in range(4)
+        ]
+        result = aggregator.aggregate(outputs)
+        assert result is not None and result.kv_connector_output is not None
+        scheduler.update_connector_output(result.kv_connector_output)
+        assert scheduler._recving_thread.add_request.call_count == expected_calls
+    scheduler._recving_thread.add_request.assert_called_once_with(*remote)
 
 
 class _StopLoop(BaseException):

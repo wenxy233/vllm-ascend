@@ -166,6 +166,7 @@ Model families with `SupportsPP` implementations on Ascend:
 | DeepSeek-V4 | Text, multimodal, and MTP-drafter variants (Ascend implementation) |
 | DeepSeek-V4.1 | Text and multimodal variants (Ascend implementation) |
 | GLM-5.2 | Text variant (Ascend implementation) |
+| HY4 Flash | Text and vision-language variants (Ascend implementation, eager mode on 950DT) |
 | MiniMax-M3 | Sparse text and multimodal variants (Ascend implementation) |
 | Qwen3.6 | Dense text and MoE variants (upstream implementation) |
 | Kimi K3 | Text and multimodal variants (upstream implementation with an Ascend adapter) |
@@ -296,6 +297,7 @@ the model and hardware requirements in the relevant feature guide.
 | MTP | Supported. |
 | EAGLE3 | Supported only for MiniMax-M3 sparse models; the upstream restriction is lifted for these architectures. |
 | DFlash | Not supported. |
+| DFly | HY4 Flash supports eager PP when the last stage owns all target index and KV layers used by the drafter. |
 | DSpark | Supported only for DeepSeek-V4 and GLM-5.2 MoE-DSA models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
@@ -311,7 +313,7 @@ the model and hardware requirements in the relevant feature guide.
 | Shared Expert DP | Supported. |
 | Quantization | Supported for all quantization methods available for the model and hardware, including W4A4, W4A8, and W8A8. |
 | Weight NZ | Supported. |
-| P/D disaggregation | Supported with PP on the Prefill node only; the Decode node must use `PP1`. |
+| P/D disaggregation | Prefill PP is supported. HY4 Flash also supports eager Decode PP with `MooncakeConnectorV2` in pull mode. `MooncakeConnectorV1` requires Decode `PP1`. |
 | Async scheduling | Supported. |
 | Sequence parallelism | Supported. |
 
@@ -329,13 +331,18 @@ before enabling it with PP.
 
 ### PP in P/D-Disaggregated Serving
 
-PP is commonly enabled on the Prefill node, while the Decode node remains
-`PP1`. When using `MooncakeConnectorV1`, both the Prefill and Decode
-configurations must describe the actual Prefill topology.
+For HY4 Flash with MooncakeConnectorV2 whole-request pull, Prefill and
+Decode may use different PP sizes. See the [TP4/PP1 Prefill and TP2/PP2
+Decode example](../../developer_guide/hy4_decode_integration.md#mooncake-pull-with-decode-pp).
+
+#### MooncakeConnectorV1 configuration
+
+With `MooncakeConnectorV1`, Decode uses PP1 and both endpoints must
+describe the actual Prefill topology.
 
 | Setting | Prefill node | Decode node |
 | --- | --- | --- |
-| `--pipeline-parallel-size` | Actual Prefill PP size, for example `2`. | Currently `1`. |
+| `--pipeline-parallel-size` | Actual Prefill PP size, for example `2`. | `1` |
 | `prefill.pp_size` | Actual Prefill PP size. | The same Prefill PP size. |
 | `prefill.pp_layer_partition` | Custom Prefill partition, if used. | The same custom Prefill partition. |
 | `decode.pp_size` | `1` | `1` |
@@ -368,7 +375,7 @@ export VLLM_PP_LAYER_PARTITION="32,29"
 ```
 
 If automatic partitioning is used, omit `pp_layer_partition` on both sides.
-The current Mooncake connector requires the Prefill TP size to be greater than
+MooncakeConnectorV1 requires the Prefill TP size to be greater than
 or equal to the Decode TP size and to be an integer multiple of it.
 
 For complete P/D startup commands, see

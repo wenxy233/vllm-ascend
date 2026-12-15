@@ -28,6 +28,7 @@ from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinear
 
 from .attention import AscendHYV4FlashAttention
 from .attention_ops import _head_bmm
+from .config import uses_npu_fp32_head
 from .dfly_ops import compact_draft_c8_rows, dual_rms_concat, gated_residual, rounded_add_rms_norm
 
 logger = init_logger_ascend(__name__)
@@ -280,10 +281,7 @@ class FlashDFlyDraft(nn.Module):
         self.hidden_correction = DFlyHiddenCorrection(config)
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
-        transfer = vllm_config.kv_transfer_config
-        self.logits_processor.use_npu_fp32_head = (
-            transfer is not None and transfer.kv_role == "kv_consumer" and is_950()
-        )
+        self.logits_processor.use_npu_fp32_head = uses_npu_fp32_head(vllm_config)
         self.ffn_width = None
 
     def forward(self, embeddings, positions):

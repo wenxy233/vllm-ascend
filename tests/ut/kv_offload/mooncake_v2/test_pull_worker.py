@@ -14,7 +14,7 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MLAAttentionSpec, SlidingWindowMLASpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -30,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     group_concurrent_contiguous,
 )
+from vllm_ascend.models.hy_v4_flash.cache_config import PACKED_CACHE_FORMAT
 
 from .helpers import (
     make_circular_spec,
@@ -278,28 +279,32 @@ def test_mamba_head_groups_follow_worker_rank(local_tp, local_pcp, remote_tp, re
         assert thread._get_mamba_remote_tp_rank_groups(remote_pcp, remote_tp) == expected
 
 
-def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
+@pytest.mark.parametrize(
+    "local_layers,producer_stages,expected_pairs",
+    [
+        (["layer.0", "layer.1"], [["layer.0"], ["layer.1"]], {0: [(0, 0)], 1: [(1, 0)]}),
+        (["layer.2"], [["layer.0", "layer.1", "layer.2"]], {0: [(0, 2)]}),
+        (["layer.0"], [["layer.0", "layer.1"], ["layer.2"]], {0: [(0, 0)], 1: []}),
+        (["layer.1", "layer.2"], [["layer.0", "layer.1"], ["layer.2"]], {0: [(0, 1)], 1: [(1, 0)]}),
+    ],
+)
+def test_build_remote_layout_matches_layers_across_pp_ranks(local_layers, producer_stages, expected_pairs) -> None:
     thread = make_thread(
-        layer_names=["layer.0", "layer.1"],
-        spec_indices=[0, 0],
+        layer_names=local_layers,
+        spec_indices=[0] * len(local_layers),
         kv_cache_specs=[make_full_spec()],
     )
     thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
-    pp0 = make_pp_metadata(layer_names=["layer.0"])
-    pp1 = make_pp_metadata(layer_names=["layer.1"], tp_base_addrs={0: [[6000]]})
-    groups = make_metadata_groups()
-    groups = SimpleNamespace(
-        pcp_size=1,
-        tp_size=1,
-        dcp_size=1,
-        use_kv_pp=False,
-        metadata_by_pp_rank={0: pp0, 1: pp1},
+    groups = replace(
+        make_metadata_groups(),
+        pp_size=len(producer_stages),
+        metadata_by_pp_rank={rank: make_pp_metadata(layer_names=layers) for rank, layers in enumerate(producer_stages)},
     )
 
-    rank_groups, pairs = thread._build_remote_transfer_layout(groups)  # type: ignore[arg-type]
+    rank_groups, pairs = thread._build_remote_transfer_layout(groups)
 
-    assert pairs == {0: [(0, 0)], 1: [(1, 0)]}
-    assert rank_groups == {0: {(0, 0): [[0]]}, 1: {(1, 0): [[0]]}}
+    assert pairs == expected_pairs
+    assert rank_groups == {rank: {pair: [[0]] for pair in matches} for rank, matches in expected_pairs.items()}
     assert thread._get_layer_remote_tp_rank_groups.call_count == 1
 
 
@@ -1461,9 +1466,21 @@ def test_worker_run_marks_only_failed_requests_and_finishes_the_batch(
     request_queue.task_done.assert_called_once_with()
 
 
-def test_flash_hidden_cache_tp4_to_tp1_preserves_complete_packed_rows() -> None:
+@pytest.mark.parametrize(
+    "spec_cls,local_tp,local_rank",
+    [(HiddenStateCacheSpec, 1, 0), (MLAAttentionSpec, 2, 0), (SlidingWindowMLASpec, 2, 1)],
+)
+def test_flash_pull_preserves_complete_packed_rows(spec_cls, local_tp, local_rank) -> None:
     # Include arbitrary KV, FP8 scale, IndexPool, and position bytes in each row.
-    spec = HiddenStateCacheSpec(block_size=16, num_kv_heads=1, head_size=1024, dtype=torch.uint8)
+    sliding = {"sliding_window": 512} if spec_cls is SlidingWindowMLASpec else {}
+    spec = spec_cls(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        cache_dtype_str=None if spec_cls is HiddenStateCacheSpec else PACKED_CACHE_FORMAT,
+        **sliding,
+    )
     shape = (1, 16, 1024)
     producers = [torch.randint(0, 256, (3, *shape), dtype=torch.uint8) for _ in range(4)]
     for cache in producers[1:]:
@@ -1471,6 +1488,8 @@ def test_flash_hidden_cache_tp4_to_tp1_preserves_complete_packed_rows() -> None:
     consumer = torch.zeros_like(producers[0])
     page_bytes = spec.page_size_bytes
     thread = make_thread(
+        tp_size=local_tp,
+        tp_rank=local_rank,
         kv_cache_specs=[spec],
         kv_caches_base_addr=[[consumer.data_ptr()]],
         block_shapes=[[shape]],
@@ -1509,11 +1528,50 @@ def test_flash_hidden_cache_tp4_to_tp1_preserves_complete_packed_rows() -> None:
             dst,
             lengths,
         )
+        assert src == [consumer[1].data_ptr()]
+        assert dst == [producers[remote_rank][2].data_ptr()]
         assert lengths == [page_bytes]
         for local_ptr, remote_ptr, length in zip(src, dst, lengths):
             ctypes.memmove(local_ptr, remote_ptr, length)
         torch.testing.assert_close(consumer[1], producers[remote_rank][2], atol=0, rtol=0)
         assert consumer[0].count_nonzero() == consumer[2].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("spec_cls,first_page", [(MLAAttentionSpec, 0), (SlidingWindowMLASpec, 1)])
+def test_flash_pull_selects_required_packed_pages(spec_cls, first_page) -> None:
+    sliding = {"sliding_window": 512} if spec_cls is SlidingWindowMLASpec else {}
+    spec = spec_cls(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        cache_dtype_str=PACKED_CACHE_FORMAT,
+        **sliding,
+    )
+    # A 528-token prompt fills 33 pages. Only the last 32 are in the sliding window.
+    local_pages = list(range(100, 133))
+    remote_pages = list(range(200, 233))
+    thread = make_thread(kv_cache_specs=[spec])
+    transfers = thread._compute_group_block_ids(
+        request_id="flash",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        spec_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=local_pages,
+        local_full_group_block_ids=local_pages,
+        remote_group_block_ids=remote_pages,
+        local_num_prompt_tokens=528,
+        remote_num_prompt_tokens=528,
+        num_computed_tokens=0,
+        local_block_size_scale=1,
+        remote_block_size_scale=1,
+        spec=spec,
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert transfers == [(0, local_pages[first_page:], remote_pages[first_page:])]
 
 
 @pytest.mark.parametrize("spec_cls", [MLAAttentionSpec, HiddenStateCacheSpec])

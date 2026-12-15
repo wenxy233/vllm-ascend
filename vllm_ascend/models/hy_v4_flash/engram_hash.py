@@ -49,7 +49,7 @@ def batched_hashes(
 class DecodeHashGraph:
     """Capture hash arithmetic; keep request boundaries as explicit inputs.
 
-    The graph writes the existing padded output view. Request layout changes
+    The graph writes a persistent padded output buffer. Request layout changes
     update only fixed input buffers, including the validity mask for padding.
     CPU-offloaded embedding lookup still consumes the completed hash tensor.
     """

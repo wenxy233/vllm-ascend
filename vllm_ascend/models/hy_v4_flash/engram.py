@@ -226,7 +226,9 @@ class FlashNgramHashState(nn.Module):
                 if graphs is None:
                     self._decode_hash_graphs = graphs = {}
                 key = (
-                    output.data_ptr(),
+                    output.device,
+                    torch.npu.current_stream(output.device).npu_stream,
+                    output.dtype,
                     tuple(output.shape),
                     tuple(output.stride()),
                     input_ids.dtype,
@@ -244,10 +246,12 @@ class FlashNgramHashState(nn.Module):
                         self.pad_id,
                         self.layout.pad_token_id,
                         self.visual_token_ids,
-                        output,
+                        torch.empty_like(output),
                     )
                     logger.info("HYV4 ENGRAM_HASH_GRAPH_CAPTURE capacity=%d pid=%d", output.shape[1], os.getpid())
-                return graphs[key].run(input_ids, lookback, query_start_loc)
+                # Each stream replays into its own persistent graph output.
+                # Publish a copy so later replays cannot overwrite an in-flight request.
+                return output.copy_(graphs[key].run(input_ids, lookback, query_start_loc))
 
             return batched_hashes(
                 input_ids,
