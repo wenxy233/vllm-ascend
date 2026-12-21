@@ -42,11 +42,11 @@ def test_receive_queue_drained_before_unregister(mode):
         assert completed.is_set() and not q.is_alive()
         events.append("unregister")
 
-    with patch.object(pw.torch.npu, "set_device"), patch.object(pw, "global_te") as te:
-        te.transfer_engine = w.engine
-        te.registered_buffers = [(32, 128)]
-        te.unregister_buffer.side_effect = unregister
-        te.release_engine_and_registrations.side_effect = lambda: events.append("release") or [(32, 128)]
+    with patch.object(pw.torch.npu, "set_device"), patch.object(pw, "global_te") as transfer_engine:
+        transfer_engine.transfer_engine = w.engine
+        transfer_engine.registered_buffers = [(32, 128)]
+        transfer_engine.unregister_buffer.side_effect = unregister
+        transfer_engine.release_engine_and_registrations.side_effect = lambda: events.append("release") or [(32, 128)]
         q.start()
         assert q.ready_event.wait(3)
         future = q.executor.submit(pending_read)
@@ -55,7 +55,7 @@ def test_receive_queue_drained_before_unregister(mode):
             q.join(3)
             assert not q.is_alive()
             assert not shutdown.done()
-            te.unregister_buffer.assert_not_called()
+            transfer_engine.unregister_buffer.assert_not_called()
             gate.set()
             future.result(timeout=3)
             shutdown.result(timeout=3)
@@ -66,22 +66,22 @@ def test_receive_queue_drained_before_unregister(mode):
 
 def test_other_engine_rejected():
     w = worker()
-    with patch.object(pw, "global_te") as te, pytest.raises(RuntimeError, match="dedicated registered"):
+    with patch.object(pw, "global_te") as transfer_engine, pytest.raises(RuntimeError, match="dedicated registered"):
         w.close_dedicated_transfer_engine()
-    te.unregister_buffer.assert_not_called()
-    te.release_engine_and_registrations.assert_not_called()
+    transfer_engine.unregister_buffer.assert_not_called()
+    transfer_engine.release_engine_and_registrations.assert_not_called()
 
 
 def test_unregister_failure_keeps_engine():
     w = worker()
-    with patch.object(pw, "global_te") as te:
-        te.transfer_engine = w.engine
-        te.registered_buffers = [(32, 128)]
-        te.unregister_buffer.side_effect = RuntimeError("still registered")
+    with patch.object(pw, "global_te") as transfer_engine:
+        transfer_engine.transfer_engine = w.engine
+        transfer_engine.registered_buffers = [(32, 128)]
+        transfer_engine.unregister_buffer.side_effect = RuntimeError("still registered")
         with pytest.raises(RuntimeError, match="still registered"):
             w.close_dedicated_transfer_engine()
-        assert w.engine is te.transfer_engine
-        te.release_engine_and_registrations.assert_not_called()
+        assert w.engine is transfer_engine.transfer_engine
+        transfer_engine.release_engine_and_registrations.assert_not_called()
 
 
 def test_default_unchanged():
@@ -90,7 +90,7 @@ def test_default_unchanged():
     c.connector_scheduler = None
     c.kv_transfer_config = Mock()
     c.kv_transfer_config.get_from_extra_config.return_value = False
-    with patch.object(pw, "global_te") as te:
+    with patch.object(pw, "global_te") as transfer_engine:
         c.shutdown()
-    te.unregister_buffer.assert_not_called()
-    te.release_engine_and_registrations.assert_not_called()
+    transfer_engine.unregister_buffer.assert_not_called()
+    transfer_engine.release_engine_and_registrations.assert_not_called()
