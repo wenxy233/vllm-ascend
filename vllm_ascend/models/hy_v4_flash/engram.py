@@ -1292,8 +1292,10 @@ class FlashModelState(AscendModelState):
                 layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
-        """Use the common runner's global device-length policy for DFly."""
-        return self._decode_optimizations and self._flash_model.uses_dfly
+        # Eager verification and mixed batches read CPU lengths even when
+        # decode fusions are enabled. A rejected draft must shorten the causal
+        # window before the next forward, including on a single pipeline stage.
+        return False
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL

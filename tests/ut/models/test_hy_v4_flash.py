@@ -1277,15 +1277,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         (False, False),
         (False, True),
         (True, False),
-        pytest.param(
-            True,
-            True,
-            marks=pytest.mark.xfail(
-                raises=AssertionError,
-                strict=True,
-                reason="DFly CPU length sync is disabled; eager verification can retain optimistic causal lengths",
-            ),
-        ),
+        (True, True),
     ],
 )
 def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optimizations, uses_dfly):

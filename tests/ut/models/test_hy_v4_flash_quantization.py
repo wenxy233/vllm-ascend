@@ -41,6 +41,7 @@ def runtime(monkeypatch):
             tensor_parallel_size=1,
         ),
         use_v2_model_runner=True,
+        scheduler_config=SimpleNamespace(async_scheduling=True),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         cache_config=SimpleNamespace(cache_dtype="fp8"),
         speculative_config=None,
@@ -137,6 +138,23 @@ def test_pipeline_decode_roles(runtime, role, method, sequence_parallel, error):
     else:
         with pytest.raises(ValueError, match=error):
             model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("role", [None, "kv_consumer"])
+def test_pipeline_dfly_requires_async_scheduling(runtime, role):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.parallel_config.tensor_parallel_size = 2
+    runtime.parallel_config.use_sequence_parallel_moe = False
+    runtime.model_config.enforce_eager = True
+    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
+    runtime.scheduler_config.async_scheduling = False
+    model.validate_runtime(runtime)
+    runtime.speculative_config = SimpleNamespace(method="dfly")
+    with pytest.raises(ValueError, match="requires async scheduling"):
+        model.validate_runtime(runtime)
+    runtime.parallel_config.pipeline_parallel_size = 1
+    model.validate_runtime(runtime)
 
 
 @pytest.mark.parametrize("eager,ihc", [(False, True), (True, False)])

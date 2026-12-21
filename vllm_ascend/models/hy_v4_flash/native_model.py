@@ -122,6 +122,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         raise ValueError("HYV4 Flash fused MC2 requires CANN MegaMoE (enable_fused_mc2=2) with ModelSlim MXFP and EP")
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
+    # Synchronous PP can schedule drafts before the previous sampled token
+    # reaches the first stage, leaving fewer query rows than verification logits.
+    if parallel.pipeline_parallel_size > 1 and spec is not None and not vllm_config.scheduler_config.async_scheduling:
+        raise ValueError("HYV4 Flash pipeline parallelism with DFly requires async scheduling")
     # Packed cache pages include IndexPool and position state. Mooncake V2 pull
     # copies these replicated MLA pages whole, including across unequal TP sizes.
     if transfer is not None and (
