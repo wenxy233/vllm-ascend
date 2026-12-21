@@ -65,6 +65,22 @@ class PrefetchedEngramRows:
         return rows
 
 
+def _supports_pipeline_decode_graph(vllm_config: VllmConfig) -> bool:
+    """Only the dedicated two-stage, single-replica DFly consumer can replay."""
+    parallel = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    return (
+        is_decode_consumer(vllm_config)
+        and parallel.pipeline_parallel_size == 2
+        and parallel.tensor_parallel_size == parallel.data_parallel_size == 1
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and vllm_config.model_config.quantization == "ascend"
+        and spec is not None
+        and (getattr(spec, "custom_method", None) or spec.method) == "dfly"
+        and spec.num_speculative_tokens == 5
+    )
+
+
 def validate_runtime(vllm_config: VllmConfig) -> None:
     model = vllm_config.model_config
     config = model.hf_text_config
@@ -73,8 +89,11 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     transfer = vllm_config.kv_transfer_config
     if parallel.pipeline_parallel_size > 1:
-        if not model.enforce_eager or not config.enable_ihc:
-            raise ValueError("HYV4 Flash Ascend pipeline parallelism requires eager iHC")
+        if not config.enable_ihc or (not model.enforce_eager and not _supports_pipeline_decode_graph(vllm_config)):
+            raise ValueError(
+                "HYV4 Flash Ascend pipeline parallelism requires eager iHC or a dedicated "
+                "TP1 DP1 PP2 iHC consumer with ModelSlim, DFly5 and FULL_DECODE_ONLY"
+            )
         if transfer is not None and transfer.kv_role == "kv_both":
             raise ValueError("HYV4 Flash PP requires separate KV producer and consumer roles")
         if uses_prefill_ops(vllm_config):

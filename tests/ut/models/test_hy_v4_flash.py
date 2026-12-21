@@ -1889,6 +1889,50 @@ def test_int8_storage_loads_group_scales_and_matches_cpu_lookup(monkeypatch):
     torch.testing.assert_close(embedding.prefetch_rows(hashes), expected.view(3, 1, 4), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("slots,use_uva", [((0, 1), False), ((2, 3), True), ((1, 3), False)])
+def test_pp_graph_engram_preserves_global_hash_slots(monkeypatch, slots, use_uva):
+    class Embedding:
+        head_start, head_end, dim = 0, 1, 1
+
+        def __call__(self, hashes):
+            return hashes.float().unsqueeze(-1) + 10
+
+        def prefetch_rows(self, hashes, *, out):
+            out.copy_(hashes.unsqueeze(-1) + 20)
+
+    layer_ids = [2, 12, 22, 32]
+    layers = [None] * 42
+    indices = {layer_ids[slot] - 1: slot for slot in slots}
+    for i in indices:
+        layers[i] = SimpleNamespace(engram_layer=SimpleNamespace(multi_head_embedding=Embedding()))
+    flash = SimpleNamespace(
+        pipeline_parallel=True,
+        engram_hash_indices=indices,
+        layers=layers,
+        engram_hash=SimpleNamespace(layout=SimpleNamespace(layer_ids=layer_ids), offsets=torch.zeros(4, 1)),
+    )
+    config = SimpleNamespace(
+        kv_transfer_config=None,
+        compilation_config=SimpleNamespace(static_forward_context={}, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=24, max_num_seqs=4),
+        uniform_decode_query_len=6,
+    )
+    monkeypatch.setattr(engram.AscendModelState, "__init__", lambda *_: None)
+    monkeypatch.setattr(engram, "uses_decode_fusions", lambda _: False)
+    model = SimpleNamespace(model=flash, token_lookback_depth=2)
+    state = engram.FlashModelState(config, model, None, torch.device("cpu"))
+    pointers = {}
+    for count in (24, 6, 12):
+        hashes, rows = state.prepare_engram_dummy_inputs(count // 6, count)["prepared_engram"]
+        assert hashes.shape == (4, count, 1) and tuple(rows) == slots
+        hashes.copy_(torch.arange(4)[:, None, None] + count)
+        state._prepare_engram_rows(hashes, rows, use_uva=use_uva)
+        for slot, output in rows.items():
+            assert output.shape == (count, 1, 1)
+            assert torch.all(output == count + slot + (20 if use_uva else 10))
+            assert output.data_ptr() == pointers.setdefault(slot, output.data_ptr())
+
+
 def test_dummy_graph_inputs_clear_replayed_rows_without_reallocating():
     state = engram.FlashModelState.__new__(engram.FlashModelState)
     state.model = SimpleNamespace(token_lookback_depth=2)

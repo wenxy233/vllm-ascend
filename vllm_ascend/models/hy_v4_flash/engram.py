@@ -1216,6 +1216,7 @@ class FlashModelState(AscendModelState):
     """Own fixed graph inputs through the public ModelState preparation hooks."""
 
     _graph_hashes: Any
+    _pp_engram_slots: tuple[int, ...] | None = None
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -1241,9 +1242,14 @@ class FlashModelState(AscendModelState):
                 dtype=torch.int32,
                 device=device,
             )
+            # The hash kernel uses global seeds and offsets. Only materialize
+            # embeddings that live on this stage, retaining their global slots.
+            layer_ids = state.layout.layer_ids
+            if getattr(self._flash_model, "pipeline_parallel", False):
+                self._pp_engram_slots = tuple(self._flash_model.engram_hash_indices.values())
+                layer_ids = [layer_ids[i] for i in self._pp_engram_slots]
             self._engram_embeddings = tuple(
-                self._flash_model.layers[layer - 1].engram_layer.multi_head_embedding
-                for layer in state.layout.layer_ids
+                self._flash_model.layers[layer - 1].engram_layer.multi_head_embedding for layer in layer_ids
             )
             self._graph_rows = tuple(
                 torch.zeros(
@@ -1341,12 +1347,10 @@ class FlashModelState(AscendModelState):
     def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):
         if self._graph_hashes is None:
             return {}
-        return {
-            "prepared_engram": (
-                self._graph_hashes[:, :num_tokens],
-                tuple(rows[:num_tokens] for rows in self._graph_rows),
-            )
-        }
+        rows = tuple(tensor[:num_tokens] for tensor in self._graph_rows)
+        slots = self._pp_engram_slots
+        outputs = rows if slots is None else dict(zip(slots, rows, strict=True))
+        return {"prepared_engram": (self._graph_hashes[:, :num_tokens], outputs)}
 
     def _can_fuse_rope_hash(self, input_batch):
         return (
@@ -1398,6 +1402,7 @@ class FlashModelState(AscendModelState):
             packed_hashes = None
             if (
                 not use_uva
+                and not isinstance(rows, dict)
                 and rows
                 and all(
                     output.shape == rows[0].shape
@@ -1453,7 +1458,7 @@ class FlashModelState(AscendModelState):
             hashes, rows = inputs["prepared_engram"]
             if input_batch.is_dummy:
                 hashes.fill_(-1)
-                for output in rows:
+                for output in rows.values() if isinstance(rows, dict) else rows:
                     output.zero_()
             else:
                 self._flash_model.engram_hash.prepare_batch_hashes(
@@ -1471,6 +1476,15 @@ class FlashModelState(AscendModelState):
 
     def _prepare_engram_rows(self, hashes, rows, *, use_uva, packed_hashes=None):
         embeddings = self._engram_embeddings
+        if isinstance(rows, dict):
+            # PP rows are keyed by the global hash slot used by the stage
+            # forward. Do not zip a late stage with the first hash slices.
+            for embedding, (slot, output) in zip(embeddings, rows.items(), strict=True):
+                if use_uva:
+                    embedding.prefetch_rows(hashes[slot], out=output)
+                else:
+                    output.copy_(embedding(hashes[slot]))
+            return
         if use_uva and rows:
             if (
                 len(embeddings) == NUM_LAYERS
