@@ -46,6 +46,45 @@ Verify the following before starting the service:
   and port.
 - HCCL and, for a Ray deployment, the Ray resource view are healthy.
 
+For multi-node PP, we recommend a low-latency host network with a link speed
+**greater than 50 Gbit/s** on each node. Slower links can still work, but
+delays in exchanging tensor metadata over Gloo can stall the next pipeline
+stage even when the NPU interconnect is fast.
+
+On each node, set `GLOO_SOCKET_IFNAME` to the local high-speed interface
+before starting vLLM or Ray.
+
+??? tip "Check the network interface and link speed"
+
+    For container deployments, the following steps assume host networking.
+
+    1. In the vLLM runtime environment, find the network interface
+        (`Iface`) for the peer node's IPv4 subnet.
+
+        ```bash
+        route -n
+        ```
+
+    2. For a physical interface, skip to step 3. For a VLAN, run the
+        following command on the host with sufficient privileges.
+        The third column lists the VLAN's parent interface.
+
+        ```bash
+        cat /proc/net/vlan/config
+        ```
+
+    3. On the host, replace `<physical_interface>` with the physical
+        interface name (the parent for a VLAN) and check its link speed and state.
+
+        ```bash
+        cat /sys/class/net/<physical_interface>/{speed,operstate}
+        ```
+
+        An active 200 Gbit/s link shows `200000` (Mbit/s) and `up`.
+
+    Set `GLOO_SOCKET_IFNAME` to the interface identified in step 1,
+    even if it is a VLAN.
+
 ### Single-Node Deployment
 
 The following example demonstrates the minimum PP syntax on two NPUs. Use this
@@ -287,7 +326,7 @@ the model and hardware requirements in the relevant feature guide.
 | MTP | Supported. |
 | EAGLE3 | Supported only for MiniMax-M3 sparse models; the upstream restriction is lifted for these architectures. |
 | DFlash | Not supported. |
-| DFly | Experimental for HY4 Flash on Ascend 950 with eager iHC and sequence-parallel MoE disabled. |
+| DFly | Experimental for HY4 Flash on Ascend 950. Enable iHC and asynchronous scheduling. Disable sequence-parallel MoE. Use eager execution except for the dedicated PP2 Decode configuration below. |
 | DSpark | Supported only for DeepSeek-V4 and GLM-5.2 MoE-DSA models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
@@ -330,13 +369,37 @@ For a standalone four-card HY4 Flash FP8 deployment with automatic KV sizing:
 ```bash
 vllm serve tencent/Hy4-flash-FP8 \
     --tensor-parallel-size 2 --pipeline-parallel-size 2 \
-    --enable-expert-parallel --enforce-eager --dtype bfloat16 \
+    --enable-expert-parallel --enforce-eager --async-scheduling --dtype bfloat16 \
     --kv-cache-dtype fp8 --block-size 64 --max-model-len 2048 \
     --max-num-seqs 2 --max-num-batched-tokens 256 \
     --engram-config '{"cpu_offload":true}' \
     --additional-config '{"enable_fused_mc2":0,"enable_mlapo":false,"enable_flashcomm1":false}' \
     --speculative-config '{"method":"dfly","num_speculative_tokens":5}'
 ```
+
+#### HY4 Flash PP2 Decode graphs
+
+On Ascend 950, a dedicated HY4 Flash Decode worker can experimentally use
+`FULL_DECODE_ONLY` with `MooncakeConnectorV2` in pull mode. Use a ModelSlim
+W4A8 checkpoint (`W4A8_MXFP`, group size 32), BF16 compute, FP8 KV cache and
+iHC. Keep sequence-parallel MoE disabled. Run the Prefill worker in eager
+mode without DFly.
+
+Use these options on the Decode worker with a separate `kv_consumer`
+configuration. Set `decode.pp_size` to `2` on both sides of the connector.
+Omit `--enforce-eager` on the Decode worker.
+
+```bash
+--tensor-parallel-size 1 --data-parallel-size 1 --pipeline-parallel-size 2 \
+--async-scheduling --quantization ascend --dtype bfloat16 --kv-cache-dtype fp8 \
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+```
+
+If the standard Mooncake pull worker exclusively owns the transfer engine,
+set `close_dedicated_pull_engine` to `true` in `kv_connector_extra_config`
+to drain pending reads and unregister KV buffers during shutdown. Leave it
+at the default `false` when sharing an engine across connectors.
 
 ### PP in P/D-Disaggregated Serving
 

@@ -1298,10 +1298,8 @@ class FlashModelState(AscendModelState):
                 layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
-        # Eager verification and mixed batches read CPU lengths even when
-        # decode fusions are enabled. A rejected draft must shorten the causal
-        # window before the next forward, including on a single pipeline stage.
-        return False
+        """Use the common runner's global device-length policy for DFly."""
+        return self._decode_optimizations and self._flash_model.uses_dfly
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
@@ -1486,6 +1484,28 @@ class FlashModelState(AscendModelState):
                     output.copy_(embedding(hashes[slot]))
             return
         if use_uva and rows:
+            if (
+                len(embeddings) == NUM_LAYERS
+                and all(
+                    getattr(e, "int8", False)
+                    and getattr(e, "scale_group", None) == 16
+                    and e.tp_size == 1
+                    and e.head_start == e.vocab_start == 0
+                    and e.head_end == hashes.shape[2]
+                    and isinstance(e._host_buffers.get("weight"), (HostUvaBuffer, SharedUvaBuffer))
+                    and isinstance(e._host_buffers.get("scale"), (HostUvaBuffer, SharedUvaBuffer))
+                    for e in embeddings
+                )
+                and try_gather_decode_engram_rows(
+                    hashes,
+                    tuple(e._host_buffers["weight"].ptrs for e in embeddings),
+                    tuple(e.vocab_end for e in embeddings),
+                    rows,
+                    scale_ptrs=tuple(e._host_buffers["scale"].ptrs for e in embeddings),
+                )
+            ):
+                logger.info_once("HYV4 Decode uses fused four-layer INT8 Engram UVA lookup")
+                return
             if (
                 len(embeddings) == NUM_LAYERS
                 and all(
