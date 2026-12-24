@@ -718,10 +718,13 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
             self.num_redundant_experts = self.model.num_redundant_experts
         # With automatic KV sizing, avoid a temporary FP32 vocabulary copy
         # on the sampling stage, including when running without a drafter.
-        standalone_pp = (
-            vllm_config.kv_transfer_config is None and vllm_config.parallel_config.pipeline_parallel_size > 1
-        )
-        if is_950() and (standalone_pp or is_decode_consumer(vllm_config)) and get_pp_group().is_last_rank:
+        pipeline = vllm_config.parallel_config.pipeline_parallel_size > 1
+        standalone_pp = pipeline and vllm_config.kv_transfer_config is None
+        if (
+            is_950()
+            and (standalone_pp or is_decode_consumer(vllm_config))
+            and (not pipeline or get_pp_group().is_last_rank)
+        ):
             self.logits_processor = FlashLogitsProcessor(self.logits_processor)
             # DFly shares this head, but owns a public logits processor. Its
             # projection hook must use the same BF16-input/FP32-output path.

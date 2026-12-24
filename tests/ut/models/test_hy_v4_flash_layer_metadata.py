@@ -171,6 +171,7 @@ def test_model_head_processor_preserves_options_and_dtype(monkeypatch):
         (2, None, True, None, True),
         (2, "kv_producer", True, None, False),
         (2, "kv_consumer", False, None, False),
+        (2, "kv_consumer", True, None, True),
     ],
 )
 def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(
@@ -192,7 +193,12 @@ def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(
 
     monkeypatch.setattr(model, "validate_runtime", lambda config: None)
     monkeypatch.setattr(model, "is_950", lambda: True)
-    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_last_rank=last))
+
+    def pp_group():
+        assert pp > 1, "PP1 must work without an initialized pipeline group"
+        return SimpleNamespace(is_last_rank=last)
+
+    monkeypatch.setattr(model, "get_pp_group", pp_group)
     monkeypatch.setattr(model.HYV4ForCausalLM, "__init__", init_target)
     monkeypatch.setattr(model.AscendHYV4FlashForCausalLM, "init_weight_loading", lambda self, config: None)
     config = SimpleNamespace(
