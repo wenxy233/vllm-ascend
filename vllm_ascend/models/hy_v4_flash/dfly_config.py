@@ -152,6 +152,8 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
         start, end = get_pp_indices(num_layers, pp_size - 1, pp_size)
         draft = spec.draft_model_config.hf_config
         indices = draft.target_index_layer
+        if indices is None:
+            raise ValueError("HY4 DFly requires target_index_layer to check the last PP stage")
         # Upstream expands a shared index only after parallel validation.
         sources = set(draft.target_kv_layers)
         sources.update([indices] if isinstance(indices, int) else indices)
