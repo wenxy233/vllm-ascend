@@ -85,6 +85,18 @@ def _supports_pipeline_decode_graph(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _supports_mega_mhc_parallelism(vllm_config: VllmConfig) -> bool:
+    parallel = vllm_config.parallel_config
+    if parallel.pipeline_parallel_size == 1:
+        return parallel.tensor_parallel_size == 1
+    return (
+        not vllm_config.model_config.enforce_eager
+        and _supports_pipeline_decode_graph(vllm_config)
+        and not parallel.use_sequence_parallel_moe
+        and vllm_config.scheduler_config.async_scheduling
+    )
+
+
 def _validate_eplb(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
@@ -236,12 +248,11 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         self.hc_mlp_layer = self.hc_layer_cls(config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer")
         self.defer_reduction = False
         self.ihc_attn_boundary = self.ihc_mlp_boundary = None
-        parallel = vllm_config.parallel_config
         self._use_mega_mhc_decode = uses_decode_fusions(vllm_config)
         self._use_mega_mhc_prefill = uses_eager_prefill_fusions(vllm_config)
         self._use_mega_mhc = (
             (self._use_mega_mhc_decode or self._use_mega_mhc_prefill)
-            and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+            and _supports_mega_mhc_parallelism(vllm_config)
             and config.enable_ihc
             and config.hidden_size == 3072
             and has_cann_prefill_operators("mega_mhc")
@@ -598,13 +609,13 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         elif self.engram_hash is not None:
             layer_name = self.layers[self.start_layer].self_attn.layer_name
             hashes = self._prepare_engram_hashes(input_ids, lookback_token_ids, layer_name)
+        # Carry MLP output only within this stage. At Engram and stage boundaries
+        # the loop below materializes the ordinary iHC state before any transfer.
+        first_layer = self.layers[self.start_layer]
         cross_layer_mega_mhc = (
-            not self.pipeline_parallel
+            getattr(first_layer, "_use_mega_mhc", False)
             and hidden.shape[0] >= 1
-            and (
-                self.layers[self.start_layer]._has_mega_mhc_batch()
-                or (hidden.shape[0] >= 2048 and self.layers[self.start_layer]._has_mega_mhc_prefill())
-            )
+            and (first_layer._has_mega_mhc_batch() or (hidden.shape[0] >= 2048 and first_layer._has_mega_mhc_prefill()))
         )
         pending = None
         for layer_index in range(self.start_layer, self.end_layer):
