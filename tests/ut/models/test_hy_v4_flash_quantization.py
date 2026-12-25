@@ -41,6 +41,7 @@ def runtime(monkeypatch):
             tensor_parallel_size=1,
         ),
         use_v2_model_runner=True,
+        scheduler_config=SimpleNamespace(async_scheduling=True),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         cache_config=SimpleNamespace(cache_dtype="fp8"),
         speculative_config=None,
@@ -88,6 +89,7 @@ def test_flash_eplb_target_only(runtime, monkeypatch):
         (4, 1, 1, "MooncakeConnectorV2", False),
         (1, 1, 4, "MooncakeConnectorV2", False),
         (2, 2, 1, "MooncakeConnectorV2", False),
+        (2, 2, 1, "AscendStoreConnector", True),
         (1, 1, 4, "MooncakeConnectorV2", True),
         (4, 1, 1, "AscendStoreConnector", True),
     ],
@@ -152,6 +154,109 @@ def _mooncake_transfer(role):
         kv_connector="MooncakeConnectorV2",
         get_from_extra_config=lambda key, default: default,
     )
+
+
+@pytest.mark.parametrize(
+    "role,method,sequence_parallel,error",
+    [
+        (None, None, False, None),
+        (None, "dfly", False, None),
+        ("kv_consumer", "dfly", False, None),
+        ("kv_consumer", None, True, "sequence-parallel MoE"),
+        (None, "dfly", True, "sequence-parallel MoE"),
+        ("kv_producer", "dfly", False, "KV producer"),
+        ("kv_both", "dfly", False, "separate KV"),
+        (None, "mtp", False, "requires DFly"),
+    ],
+)
+def test_pipeline_decode_roles(runtime, role, method, sequence_parallel, error):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.parallel_config.tensor_parallel_size = 2
+    runtime.parallel_config.use_sequence_parallel_moe = sequence_parallel
+    runtime.model_config.enforce_eager = True
+    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
+    runtime.speculative_config = SimpleNamespace(method=method) if method else None
+    if error is None:
+        model.validate_runtime(runtime)
+    else:
+        with pytest.raises(ValueError, match=error):
+            model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("role", [None, "kv_consumer"])
+def test_pipeline_dfly_requires_async_scheduling(runtime, role):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.parallel_config.tensor_parallel_size = 2
+    runtime.parallel_config.use_sequence_parallel_moe = False
+    runtime.model_config.enforce_eager = True
+    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
+    runtime.scheduler_config.async_scheduling = False
+    model.validate_runtime(runtime)
+    runtime.speculative_config = SimpleNamespace(method="dfly")
+    with pytest.raises(ValueError, match="requires async scheduling"):
+        model.validate_runtime(runtime)
+    runtime.parallel_config.pipeline_parallel_size = 1
+    model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("eager,ihc", [(False, True), (True, False)])
+def test_pipeline_requires_eager_ihc(runtime, eager, ihc):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.model_config.enforce_eager = eager
+    runtime.model_config.hf_text_config.enable_ihc = ihc
+    with pytest.raises(ValueError, match="eager iHC"):
+        model.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        (None, None),
+        ("producer", "eager iHC"),
+        ("mixed", "eager iHC"),
+        ("tp", "eager iHC"),
+        ("dp", "eager iHC"),
+        ("pp", "eager iHC"),
+        ("ihc", "eager iHC"),
+        ("quant", "eager iHC"),
+        ("mode", "eager iHC"),
+        ("drafts", "eager iHC"),
+        ("sync", "async scheduling"),
+        ("sp", "sequence-parallel MoE"),
+        ("kv", "FP8 KV cache"),
+        ("layerwise", "pull mode"),
+        ("store", "pull mode"),
+    ],
+)
+def test_pp2_consumer_decode_graph(runtime, change, error):
+    parallel = runtime.parallel_config
+    parallel.pipeline_parallel_size = 3 if change == "pp" else 2
+    parallel.data_parallel_size = 2 if change == "dp" else 1
+    parallel.tensor_parallel_size = 2 if change == "tp" else 1
+    parallel.use_sequence_parallel_moe = change == "sp"
+    runtime.model_config.hf_text_config.enable_ihc = change != "ihc"
+    runtime.kv_transfer_config = _mooncake_transfer("kv_producer" if change == "producer" else "kv_consumer")
+    runtime.speculative_config = SimpleNamespace(method="dfly", num_speculative_tokens=3 if change == "drafts" else 5)
+    runtime.scheduler_config.async_scheduling = change != "sync"
+    if change == "mixed":
+        runtime.kv_transfer_config = None
+    elif change == "quant":
+        runtime.model_config.quantization = None
+    elif change == "mode":
+        runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    elif change == "kv":
+        runtime.cache_config.cache_dtype = "bfloat16"
+    elif change == "layerwise":
+        runtime.kv_transfer_config.get_from_extra_config = lambda key, default: key == "use_layerwise"
+    elif change == "store":
+        runtime.kv_transfer_config.kv_connector = "AscendStoreConnector"
+    if error is None:
+        model.validate_runtime(runtime)
+    else:
+        with pytest.raises(ValueError, match=error):
+            model.validate_runtime(runtime)
 
 
 def test_modelslim_w4a4_supports_dedicated_prefill(runtime):
