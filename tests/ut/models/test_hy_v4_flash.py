@@ -1410,6 +1410,38 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]
 
 
+@pytest.mark.parametrize("last_stage", [False, True])
+@pytest.mark.parametrize("has_slots", [False, True])
+def test_dfly_pp_rejection_length_source(last_stage, has_slots):
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    state = engram.FlashModelState.__new__(engram.FlashModelState)
+    state._decode_optimizations = True
+    state._flash_model = SimpleNamespace(uses_dfly=True)
+    state._flashmla_request_slots = torch.empty(1, dtype=torch.int32) if has_slots else None
+    runner = SimpleNamespace(
+        use_pp=True,
+        vllm_config=SimpleNamespace(num_scheduled_spec_tokens=5),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash")),
+        model_state=state,
+        speculator=object() if last_stage else None,
+        sync_spec_pp_cpu_counts=False,
+        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_np=np.array([106])),
+        num_computed_tokens_cpu=torch.tensor([101]),
+        input_buffers=SimpleNamespace(seq_lens_np=np.zeros(1, dtype=np.int32)),
+        _can_skip_spec_cpu_length_sync=lambda: NPUModelRunner._can_skip_spec_cpu_length_sync(runner),
+        _sync_num_computed_tokens=Mock(),
+    )
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    scheduler = SimpleNamespace(scheduled_cached_reqs=SimpleNamespace(req_ids=["r"]))
+    batch = SimpleNamespace(req_ids=["r"], idx_mapping_np=np.array([0]), num_scheduled_tokens=6)
+    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
+
+    # After five rejections the host upper bound is safe only with eager recovery.
+    assert runner.input_buffers.seq_lens_np[0] == (112 if has_slots else 107)
+    assert runner._sync_num_computed_tokens.call_count == (0 if has_slots else 1)
+
+
 @pytest.mark.parametrize(
     "decode_optimizations,uses_dfly",
     [

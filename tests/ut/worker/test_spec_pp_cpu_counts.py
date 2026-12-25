@@ -112,8 +112,6 @@ def runner_cls(mamba_state_cls):
 @pytest.mark.parametrize(
     "architecture,enabled",
     [
-        ("HYV4FlashForCausalLM", True),
-        ("HYV4FlashVLForConditionalGeneration", True),
         ("KimiLinearForCausalLM", True),
         ("KimiK3ForCausalLM", True),
         ("KimiK3ForConditionalGeneration", True),
@@ -132,9 +130,6 @@ def test_exact_counts_after_rejection_or_chunk(
     runner.use_pp = use_pp
     runner.is_last_pp_rank = False
     runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
-    if architecture.startswith("HYV4Flash") and use_pp and steps:
-        # The model-level DFly fast path must not override the PP host snapshot.
-        runner.model_state.can_skip_spec_cpu_length_sync = lambda: True
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
     )

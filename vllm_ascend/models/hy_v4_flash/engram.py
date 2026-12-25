@@ -45,6 +45,7 @@ from .attention_backend import flash_metadata_batch
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
 def get_flash_attention_metadata(layer_name=None):
@@ -1296,6 +1297,12 @@ class FlashModelState(AscendModelState):
                 capacity = self.vllm_config.scheduler_config.max_num_seqs
                 self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
             layer.pool_refresh = self._pool_refresh
+
+    def initialize_spec_cpu_length_sync(self, runner: "NPUModelRunner") -> None:
+        # Non-last stages have no speculator to trigger a snapshot. Only request
+        # one when this stage cannot recover exact eager lengths from FlashMLA.
+        if runner.use_pp and runner.vllm_config.num_scheduled_spec_tokens > 0:
+            runner.sync_spec_pp_cpu_counts = not self.can_skip_spec_cpu_length_sync()
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Skip the runner snapshot only when eager batches recover exact lengths below."""
