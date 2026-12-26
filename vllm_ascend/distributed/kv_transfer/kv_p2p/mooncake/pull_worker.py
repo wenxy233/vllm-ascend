@@ -104,9 +104,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.engine = engine
         self.vllm_config = vllm_config
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
-        self._process_next = (
-            self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
-        )
         self.model_config = vllm_config.model_config
         self.kv_cache_config = kv_cache_config
         self.kv_cache_specs = kv_cache_specs
@@ -176,7 +173,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.remote_layer_index_pairs: LRUCache[str, dict[int, list[tuple[int, int]]]] = LRUCache(
             maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
         )
-        self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]]] = queue.Queue()
+        self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]] | None] = queue.Queue()
+        self._admission_lock = threading.Lock()
+        self._closing = False
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
@@ -184,7 +183,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
     def add_not_transfer_request(self, request_id: str) -> None:
         """Complete a health probe without reading producer KV cache."""
-        self.finished_requests.put((request_id, False))
+        with self._admission_lock:
+            if self._closing:
+                raise RuntimeError("Mooncake pull receiver is shutting down")
+            self.finished_requests.put((request_id, False))
 
     @staticmethod
     def _get_pull_transfer_mode(vllm_config: VllmConfig) -> str:
@@ -201,7 +203,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     ) -> None:
         """Queue requests for one remote engine."""
         if requests:
-            self.request_queue.put((remote_engine_id, requests))
+            with self._admission_lock:
+                if self._closing:
+                    raise RuntimeError("Mooncake pull receiver is shutting down")
+                self.request_queue.put((remote_engine_id, requests))
 
     def get_and_clear_finished_requests(self) -> KVConnectorTransferResults:
         """Drain completion and failure together for each finished request."""
@@ -226,8 +231,36 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Consume queued requests and invoke the transfer implementation."""
         torch.npu.set_device(self.device)
         self.ready_event.set()
-        while True:
-            self._process_next()
+        while self._process_next():
+            pass
+
+    def _process_next(self) -> bool:
+        item = self.request_queue.get()
+        try:
+            if item is None:
+                return False
+            if self.pull_transfer_mode == "request":
+                self._process_next_request(*item)
+            else:
+                self._process_next_batch(*item)
+            return True
+        finally:
+            self.request_queue.task_done()
+
+    def shutdown(self) -> None:
+        """Stop submissions before waiting for outstanding READs and their callbacks."""
+        with self._admission_lock:
+            if not self._closing:
+                self._closing = True
+                if self.is_alive():
+                    self.request_queue.put(None)
+        if self.is_alive():
+            self.join(timeout=60)
+        if self.is_alive() or self.request_queue.unfinished_tasks:
+            raise RuntimeError("Mooncake pull queue did not drain before shutdown")
+        # In request mode a dequeued request can still have READs in flight.
+        self.executor.shutdown(wait=True)
+        self.engine = None
 
     def _allocate_selection_index_offset(self, remote_engine_id: str, count: int) -> int:
         """Reserve consecutive replica indices on the receiving thread across queue items."""
@@ -240,9 +273,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self._replica_selection_counters[remote_engine_id] = start + count
         return start
 
-    def _process_next_request(self) -> None:
+    def _process_next_request(self, remote_engine_id: str, requests: dict[str, ReqMeta]) -> None:
         """Process one queue item with independent request completion."""
-        remote_engine_id, requests = self.request_queue.get()
         try:
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
@@ -273,12 +305,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         except Exception:
             # Retain unknown in-flight blocks rather than publish unsafe completion.
             logger.exception("Unexpected Mooncake request processing failure for remote engine %s", remote_engine_id)
-        finally:
-            self.request_queue.task_done()
 
-    def _process_next_batch(self) -> None:
+    def _process_next_batch(self, remote_engine_id: str, requests: dict[str, ReqMeta]) -> None:
         """Process one queue item with a batch completion barrier."""
-        remote_engine_id, requests = self.request_queue.get()
         try:
             failed_request_ids: set[str] = set()
             future_to_task: dict[Future[None], tuple[int, int, int, set[str]]] = {}
@@ -325,8 +354,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         except Exception:
             # Retain unknown in-flight blocks rather than publish unsafe completion.
             logger.exception("Unexpected Mooncake batch processing failure for remote engine %s", remote_engine_id)
-        finally:
-            self.request_queue.task_done()
 
     def _finish_request(self, request_id: str, request: ReqMeta, failed: bool) -> None:
         """Publish completion only after all submitted reads have stopped."""
@@ -1682,6 +1709,13 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._recving_thread: MooncakePullRecvingThread | None = None
+        self._shutdown_lock = threading.Lock()
+
+    def shutdown(self) -> None:
+        with self._shutdown_lock:
+            if self._recving_thread is not None:
+                self._recving_thread.shutdown()
+                self._recving_thread = None
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
@@ -1736,18 +1770,20 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         if not metadata.requests:
             return
         if self.kv_transfer_config.is_kv_consumer:
-            assert self._recving_thread is not None
+            receiver = self._recving_thread
+            if receiver is None:
+                raise RuntimeError("Mooncake pull receiver is unavailable")
             request_groups: dict[str, dict[str, ReqMeta]] = {}
             for request_id, request_metadata in metadata.requests.items():
                 if request_metadata.do_virtual:
                     logger.debug("Mooncake virtual receive completed without transfer: %s", request_id)
-                    self._recving_thread.add_not_transfer_request(request_id)
+                    receiver.add_not_transfer_request(request_id)
                     continue
                 requests = request_groups.setdefault(request_metadata.remote_engine_id, {})
                 requests[request_id] = request_metadata
 
             for remote_engine_id, requests in request_groups.items():
-                self._recving_thread.add_requests(remote_engine_id, requests)
+                receiver.add_requests(remote_engine_id, requests)
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Return completed receives, including their failure status."""

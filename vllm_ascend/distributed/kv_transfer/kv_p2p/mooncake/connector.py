@@ -299,6 +299,12 @@ class MooncakePullConnector(MooncakeBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def shutdown(self) -> None:
+        if self.connector_worker is not None:
+            assert isinstance(self.connector_worker, MooncakePullConnectorWorker)
+            self.connector_worker.shutdown()
+        super().shutdown()
+
     def _create_scheduler(
         self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig"
     ) -> MooncakePullConnectorScheduler:
