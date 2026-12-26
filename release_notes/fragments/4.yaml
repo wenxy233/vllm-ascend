@@ -1,0 +1,9 @@
+pr: 4
+entries:
+  - category: bugfix
+    text: >-
+      Mooncake V2 Pull workers now finish accepted reads and stop their receiver
+      threads on shutdown. If a standard Pull worker exclusively owns its transfer
+      engine, set `close_dedicated_pull_engine` to `true` in
+      `kv_connector_extra_config` to unregister KV memory and release the engine
+      on shutdown. Leave the default `false` for shared engines.

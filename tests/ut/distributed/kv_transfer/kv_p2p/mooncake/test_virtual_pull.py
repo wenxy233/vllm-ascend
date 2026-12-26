@@ -3,6 +3,7 @@
 """Health probes must complete locally without contacting a producer."""
 
 import queue
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -111,6 +112,8 @@ def test_mixed_worker_batch_and_once_only_completion():
     worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
     worker.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
     receiver = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
+    receiver._admission_lock = threading.Lock()
+    receiver._closing = False
     receiver.finished_requests = queue.SimpleQueue()
     receiver.request_queue = queue.SimpleQueue()
     worker._recving_thread = receiver

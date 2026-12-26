@@ -160,15 +160,14 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.invalid_block_ids_lock = threading.Lock()
     thread.finished_requests = queue.SimpleQueue()
     thread.request_queue = queue.Queue()
+    thread._admission_lock = threading.Lock()
+    thread._closing = False
     for name, value in overrides.items():
         setattr(thread, name, value)
     if "group_indices" not in overrides:
         thread.group_indices = [0] * len(thread.layer_names)
     if "kv_cache_config" not in overrides:
         thread.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(thread.kv_cache_specs[0])])
-    thread._process_next = (
-        thread._process_next_request if thread.pull_transfer_mode == "request" else thread._process_next_batch
-    )
     return thread
 
 
