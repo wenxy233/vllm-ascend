@@ -452,6 +452,7 @@ transfer pool; Push uses the prefiller's sending pool.
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
+| `close_dedicated_pull_engine` | `false` | Boolean. Set to `true` only when the standard Mooncake Pull worker is the sole user of the process-wide transfer engine. On shutdown it unregisters KV memory and releases the engine. |
 | `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
 | `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
@@ -464,6 +465,13 @@ matching setting. Both Pull modes prepare addresses and
 execute READs in the transfer pool, and wait for submitted READs to finish before
 reporting a failed receive. Request mode avoids the batch completion barrier but
 can increase READ call overhead; compare both modes under the same workload.
+
+Both Pull modes drain the receiver and its READ executor on shutdown.
+By default, the process-wide engine and its registrations stay available for
+other users. For a dedicated deployment, set `close_dedicated_pull_engine`
+independently on each eligible producer or consumer. Drain requests on both
+sides before stopping the producer so that remote READs have finished.
+Leave the option disabled for shared engines, MemFabric and specialized workers.
 
 ### 5.3 QoS Configuration {: #qos-configuration}
 

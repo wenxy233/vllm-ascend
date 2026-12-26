@@ -62,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
+    global_te,
     invalidate_cached_metadata,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -1707,6 +1708,16 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         engine_id: str,
         kv_cache_config: KVCacheConfig,
     ) -> None:
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        self._close_dedicated_engine = transfer.get_from_extra_config("close_dedicated_pull_engine", False)
+        if not isinstance(self._close_dedicated_engine, bool):
+            raise ValueError("Mooncake close_dedicated_pull_engine must be a boolean")
+        if self._close_dedicated_engine:
+            if type(self) is not MooncakePullConnectorWorker:
+                raise ValueError("Dedicated engine shutdown requires the standard Mooncake pull worker")
+            if global_te.transfer_engine is not None:
+                raise ValueError("Cannot claim a pre-existing Mooncake transfer engine for dedicated shutdown")
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._recving_thread: MooncakePullRecvingThread | None = None
         self._shutdown_lock = threading.Lock()
@@ -1716,6 +1727,17 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             if self._recving_thread is not None:
                 self._recving_thread.shutdown()
                 self._recving_thread = None
+            # Producers have no receiver. Both roles can own registered KV memory.
+            if not self._close_dedicated_engine or self.engine is None:
+                return
+            if self.engine is not global_te.transfer_engine or not global_te.registered_buffers:
+                raise RuntimeError("Expected a dedicated registered Mooncake transfer engine")
+            # Keep the worker reference until unregistration and reset both succeed.
+            # GlobalTE remembers partial progress if a region fails to unregister.
+            global_te.unregister_buffer()
+            regions = global_te.release_engine_and_registrations()
+            self.engine = None
+            logger.info("Closed dedicated Mooncake pull engine after unregistering %d regions", len(regions))
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
