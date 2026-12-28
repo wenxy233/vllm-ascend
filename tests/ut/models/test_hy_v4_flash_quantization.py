@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
+from operator import attrgetter
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -9,6 +11,7 @@ import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 
 from vllm_ascend.models.hy_v4_flash import native_model as model
+from vllm_ascend.models.hy_v4_flash.dfly_config import AscendFlashDFlyConfig
 
 
 @pytest.fixture
@@ -39,6 +42,7 @@ def runtime(monkeypatch):
             enable_eplb=False,
             enable_dbo=False,
             tensor_parallel_size=1,
+            use_sequence_parallel_moe=False,
         ),
         use_v2_model_runner=True,
         scheduler_config=SimpleNamespace(async_scheduling=True),
@@ -156,122 +160,119 @@ def _mooncake_transfer(role):
     )
 
 
+@pytest.fixture
+def eager_pp(runtime, pp, role):
+    runtime.parallel_config.pipeline_parallel_size = pp
+    runtime.parallel_config.tensor_parallel_size = 2
+    runtime.model_config.enforce_eager = True
+    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
+    return runtime
+
+
 @pytest.mark.parametrize(
-    "role,method,sequence_parallel,error",
+    "pp,role,method,sequence_parallel,error",
     [
-        (None, None, False, None),
-        (None, "dfly", False, None),
-        ("kv_consumer", "dfly", False, None),
-        ("kv_consumer", None, True, "sequence-parallel MoE"),
-        (None, "dfly", True, "sequence-parallel MoE"),
-        ("kv_producer", "dfly", False, "KV producer"),
-        ("kv_both", "dfly", False, "separate KV"),
-        (None, "mtp", False, "requires DFly"),
+        (1, None, "dfly", True, None),
+        (2, None, None, False, None),
+        (2, None, "dfly", False, None),
+        (2, None, "dfly", True, "sequence-parallel MoE"),
+        (2, "kv_consumer", "dfly", False, None),
+        (2, "kv_consumer", "dfly", True, "sequence-parallel MoE"),
+        (3, "kv_consumer", "dfly", False, None),
+        (4, "kv_consumer", "dfly", False, None),
+        (2, "kv_consumer", None, False, None),
+        (2, "kv_consumer", None, True, "sequence-parallel MoE"),
+        (2, "kv_producer", "dfly", False, "PP prefill does not support speculative decoding"),
+        # The connector validates whether it accepts both KV roles.
+        (2, "kv_both", "dfly", False, None),
+        (2, None, "mtp", False, "requires DFly"),
     ],
 )
-def test_pipeline_decode_roles(runtime, role, method, sequence_parallel, error):
-    runtime.parallel_config.pipeline_parallel_size = 2
-    runtime.parallel_config.tensor_parallel_size = 2
-    runtime.parallel_config.use_sequence_parallel_moe = sequence_parallel
-    runtime.model_config.enforce_eager = True
-    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
-    runtime.speculative_config = SimpleNamespace(method=method) if method else None
-    if error is None:
-        model.validate_runtime(runtime)
-    else:
-        with pytest.raises(ValueError, match=error):
-            model.validate_runtime(runtime)
+def test_pipeline_decode_roles(eager_pp, method, sequence_parallel, error):
+    eager_pp.parallel_config.use_sequence_parallel_moe = sequence_parallel
+    eager_pp.speculative_config = SimpleNamespace(method=method) if method else None
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        model.validate_runtime(eager_pp)
 
 
-@pytest.mark.parametrize("role", [None, "kv_consumer"])
-def test_pipeline_dfly_requires_async_scheduling(runtime, role):
-    runtime.parallel_config.pipeline_parallel_size = 2
-    runtime.parallel_config.tensor_parallel_size = 2
-    runtime.parallel_config.use_sequence_parallel_moe = False
-    runtime.model_config.enforce_eager = True
-    runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    runtime.kv_transfer_config = _mooncake_transfer(role) if role else None
-    runtime.scheduler_config.async_scheduling = False
-    model.validate_runtime(runtime)
-    runtime.speculative_config = SimpleNamespace(method="dfly")
+@pytest.mark.parametrize("pp,role", [(2, None), (2, "kv_consumer")])
+def test_pipeline_dfly_requires_async_scheduling(eager_pp):
+    eager_pp.scheduler_config.async_scheduling = False
+    model.validate_runtime(eager_pp)
+    eager_pp.speculative_config = SimpleNamespace(method="dfly")
     with pytest.raises(ValueError, match="requires async scheduling"):
-        model.validate_runtime(runtime)
-    runtime.parallel_config.pipeline_parallel_size = 1
-    model.validate_runtime(runtime)
+        model.validate_runtime(eager_pp)
+    eager_pp.parallel_config.pipeline_parallel_size = 1
+    model.validate_runtime(eager_pp)
 
 
-@pytest.mark.parametrize("eager,ihc", [(False, True), (True, False)])
-def test_pipeline_requires_eager_ihc(runtime, eager, ihc):
+def test_pipeline_eager_requires_ihc(runtime):
     runtime.parallel_config.pipeline_parallel_size = 2
-    runtime.model_config.enforce_eager = eager
-    runtime.model_config.hf_text_config.enable_ihc = ihc
-    with pytest.raises(ValueError, match="eager iHC"):
+    runtime.model_config.enforce_eager = True
+    runtime.model_config.hf_text_config.enable_ihc = False
+    with pytest.raises(ValueError, match="requires iHC"):
+        model.validate_runtime(runtime)
+
+
+_PP_GRAPH_ERROR = "PP graph mode.*--enforce-eager"
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        (None, None, None),
+        ("kv_transfer_config", _mooncake_transfer("kv_producer"), _PP_GRAPH_ERROR),
+        ("kv_transfer_config", _mooncake_transfer("kv_both"), _PP_GRAPH_ERROR),
+        ("kv_transfer_config", None, _PP_GRAPH_ERROR),
+        ("speculative_config", None, _PP_GRAPH_ERROR),
+        ("parallel_config.tensor_parallel_size", 2, _PP_GRAPH_ERROR),
+        ("parallel_config.data_parallel_size", 2, _PP_GRAPH_ERROR),
+        ("parallel_config.pipeline_parallel_size", 3, _PP_GRAPH_ERROR),
+        ("parallel_config.pipeline_parallel_size", 4, _PP_GRAPH_ERROR),
+        ("model_config.hf_text_config.enable_ihc", False, "requires iHC"),
+        ("model_config.quantization", None, _PP_GRAPH_ERROR),
+        ("compilation_config.cudagraph_mode", CUDAGraphMode.NONE, _PP_GRAPH_ERROR),
+        ("speculative_config.method", "mtp", "requires DFly"),
+        *[("speculative_config.num_speculative_tokens", k, None) for k in (None, 1, 2, 3, 4)],
+        ("speculative_config.num_speculative_tokens", 6, _PP_GRAPH_ERROR),
+        ("scheduler_config.async_scheduling", False, "async scheduling"),
+        ("cache_config.cache_dtype", "bfloat16", "FP8 KV cache"),
+        ("kv_transfer_config.get_from_extra_config", {"use_layerwise": True}.get, None),
+        ("kv_transfer_config.kv_connector", "AscendStoreConnector", None),
+    ],
+)
+def test_pp2_consumer_decode_graph(runtime, monkeypatch, field, value, error):
+    runtime.parallel_config.pipeline_parallel_size = 2
+    runtime.parallel_config.data_parallel_size = 1
+    runtime.kv_transfer_config = _mooncake_transfer("kv_consumer")
+    runtime.model_config.hf_config = SimpleNamespace(dfly_block_size=6)
+    runtime.speculative_config = SimpleNamespace(
+        method="dfly", num_speculative_tokens=5, target_model_config=runtime.model_config
+    )
+    if field:
+        path, _, attr = field.rpartition(".")
+        monkeypatch.setattr(attrgetter(path)(runtime) if path else runtime, attr, value)
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        if field == "speculative_config.num_speculative_tokens":
+            AscendFlashDFlyConfig.resolve_num_speculative_tokens(runtime.speculative_config)
         model.validate_runtime(runtime)
 
 
 @pytest.mark.parametrize(
-    "change,error",
+    "pp,tp,dp,eager,drafts,eligible",
     [
-        (None, None),
-        ("producer", "eager iHC"),
-        ("mixed", "eager iHC"),
-        ("tp", "eager iHC"),
-        ("dp", "eager iHC"),
-        ("pp", "eager iHC"),
-        ("ihc", "eager iHC"),
-        ("quant", "eager iHC"),
-        ("mode", "eager iHC"),
-        ("drafts", "eager iHC"),
-        ("sync", "async scheduling"),
-        ("sp", "sequence-parallel MoE"),
-        ("kv", "FP8 KV cache"),
-        ("layerwise", "pull mode"),
-        ("store", "pull mode"),
+        (1, 1, 2, False, 5, True),
+        (1, 2, 1, False, 5, False),
+        *[(2, 1, 1, False, k, False) for k in range(1, 5)],
+        (2, 1, 1, False, 5, True),
+        (2, 1, 1, True, 5, False),
+        (2, 2, 1, False, 5, False),
+        (2, 1, 2, False, 5, False),
+        (3, 1, 1, False, 5, False),
     ],
 )
-def test_pp2_consumer_decode_graph(runtime, change, error):
-    parallel = runtime.parallel_config
-    parallel.pipeline_parallel_size = 3 if change == "pp" else 2
-    parallel.data_parallel_size = 2 if change == "dp" else 1
-    parallel.tensor_parallel_size = 2 if change == "tp" else 1
-    parallel.use_sequence_parallel_moe = change == "sp"
-    runtime.model_config.hf_text_config.enable_ihc = change != "ihc"
-    runtime.kv_transfer_config = _mooncake_transfer("kv_producer" if change == "producer" else "kv_consumer")
-    runtime.speculative_config = SimpleNamespace(method="dfly", num_speculative_tokens=3 if change == "drafts" else 5)
-    runtime.scheduler_config.async_scheduling = change != "sync"
-    if change == "mixed":
-        runtime.kv_transfer_config = None
-    elif change == "quant":
-        runtime.model_config.quantization = None
-    elif change == "mode":
-        runtime.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    elif change == "kv":
-        runtime.cache_config.cache_dtype = "bfloat16"
-    elif change == "layerwise":
-        runtime.kv_transfer_config.get_from_extra_config = lambda key, default: key == "use_layerwise"
-    elif change == "store":
-        runtime.kv_transfer_config.kv_connector = "AscendStoreConnector"
-    if error is None:
-        model.validate_runtime(runtime)
-    else:
-        with pytest.raises(ValueError, match=error):
-            model.validate_runtime(runtime)
-
-
-@pytest.mark.parametrize(
-    "pp,tp,dp,eager,eligible",
-    [
-        (1, 1, 2, False, True),
-        (1, 2, 1, False, False),
-        (2, 1, 1, False, True),
-        (2, 1, 1, True, False),
-        (2, 2, 1, False, False),
-        (2, 1, 2, False, False),
-        (3, 1, 1, False, False),
-    ],
-)
-def test_mega_mhc_parallelism(runtime, pp, tp, dp, eager, eligible):
+def test_mega_mhc_parallelism(runtime, pp, tp, dp, eager, drafts, eligible):
     parallel = runtime.parallel_config
     parallel.pipeline_parallel_size = pp
     parallel.tensor_parallel_size = tp
@@ -279,7 +280,7 @@ def test_mega_mhc_parallelism(runtime, pp, tp, dp, eager, eligible):
     parallel.use_sequence_parallel_moe = False
     runtime.model_config.enforce_eager = eager
     runtime.kv_transfer_config = _mooncake_transfer("kv_consumer")
-    runtime.speculative_config = SimpleNamespace(method="dfly", num_speculative_tokens=5)
+    runtime.speculative_config = SimpleNamespace(method="dfly", num_speculative_tokens=drafts)
     assert model._supports_mega_mhc_parallelism(runtime) is eligible
     if pp == 2:
         runtime.kv_transfer_config = None

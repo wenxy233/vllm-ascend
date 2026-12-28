@@ -139,6 +139,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.HISPARSE_C8_OVERLAP,
+            HardwareCapability.HISPARSE_URMA_PREFETCH,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
@@ -317,6 +318,19 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows):
     profile = get_hardware_profile(device_type)
     assert profile.qwen4exp_hc_gate_mix_row_block_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_rows",
+    [
+        (AscendDeviceType.A2, 6145),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_w4a8_gmm2_tuning_min_rows(device_type, expected_min_rows):
+    assert get_hardware_profile(device_type).w4a8_gmm2_tuning_min_rows == expected_min_rows
 
 
 @pytest.mark.parametrize(

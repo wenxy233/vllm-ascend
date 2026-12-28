@@ -25,6 +25,7 @@ from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
 from .attention_backend import get_flash_attention_metadata
@@ -71,17 +72,19 @@ class PrefetchedEngramRows:
 
 def _supports_pipeline_decode_graph(vllm_config: VllmConfig) -> bool:
     """Only the dedicated two-stage, single-replica DFly consumer can replay."""
-    parallel = vllm_config.parallel_config
     spec = vllm_config.speculative_config
+    if spec is None or not is_decode_consumer(vllm_config):
+        return False
+
+    parallel = vllm_config.parallel_config
+    # PP3+ warmup can synchronize before all deferred receives are posted.
+    topology = (parallel.tensor_parallel_size, parallel.data_parallel_size, parallel.pipeline_parallel_size)
     return (
-        is_decode_consumer(vllm_config)
-        and parallel.pipeline_parallel_size == 2
-        and parallel.tensor_parallel_size == parallel.data_parallel_size == 1
+        topology == (1, 1, 2)
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
         and vllm_config.model_config.quantization == "ascend"
-        and spec is not None
-        and (getattr(spec, "custom_method", None) or spec.method) == "dfly"
-        and spec.num_speculative_tokens == 5
+        # DFly resolves a positive draft count. Reserve one query for the sampled token.
+        and spec.num_speculative_tokens < BATCH_VERIFY_MAX_QUERIES
     )
 
 
@@ -89,8 +92,12 @@ def _supports_mega_mhc_parallelism(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size == 1:
         return parallel.tensor_parallel_size == 1
+    # PP2 can replay shorter DFly drafts, but stage-local MegaMHC was tested only with five.
+    spec = vllm_config.speculative_config
     return (
-        not vllm_config.model_config.enforce_eager
+        spec is not None
+        and spec.num_speculative_tokens == 5
+        and not vllm_config.model_config.enforce_eager
         and _supports_pipeline_decode_graph(vllm_config)
         and not parallel.use_sequence_parallel_moe
         and vllm_config.scheduler_config.async_scheduling
@@ -124,25 +131,24 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     config.validate_flash_config()
     parallel = vllm_config.parallel_config
     spec = vllm_config.speculative_config
-    transfer = vllm_config.kv_transfer_config
+    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
+        raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
     if parallel.pipeline_parallel_size > 1:
-        if not config.enable_ihc or (not model.enforce_eager and not _supports_pipeline_decode_graph(vllm_config)):
+        if not config.enable_ihc:
+            raise ValueError("HYV4 Flash PP requires iHC (enable_ihc=True).")
+        if not model.enforce_eager and not _supports_pipeline_decode_graph(vllm_config):
             raise ValueError(
-                "HYV4 Flash Ascend pipeline parallelism requires eager iHC or a dedicated "
-                "TP1 DP1 PP2 iHC consumer with ModelSlim, DFly5 and FULL_DECODE_ONLY"
+                "HYV4 Flash PP graph mode is not supported with this configuration. "
+                "Use --enforce-eager to run in eager mode."
             )
-        if transfer is not None and transfer.kv_role == "kv_both":
-            raise ValueError("HYV4 Flash PP requires separate KV producer and consumer roles")
-        # PP Decode maps whole packed pages between different layer groups.
-        if is_decode_consumer(vllm_config) and (
-            transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
-        ):
-            raise ValueError("HYV4 Flash PP requires MooncakeConnectorV2 in pull mode")
         if uses_prefill_ops(vllm_config):
             if spec is not None:
-                raise ValueError("HYV4 Flash PP on a KV producer requires speculative decoding to be disabled")
+                raise ValueError("HYV4 Flash PP prefill does not support speculative decoding.")
         elif parallel.use_sequence_parallel_moe:
-            raise ValueError("HYV4 Flash PP decode requires sequence-parallel MoE to be disabled")
+            raise ValueError("HYV4 Flash PP decode does not support sequence-parallel MoE. Disable FlashComm1.")
+        # Synchronous PP may schedule drafts before the previous token arrives.
+        if spec is not None and not vllm_config.scheduler_config.async_scheduling:
+            raise ValueError("HYV4 Flash PP with DFly requires async scheduling.")
     for field in (
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
@@ -185,12 +191,6 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         model.quantization != "ascend" or ascend.megamoe_shared_expert_fusion or not use_cann_megamoe(vllm_config)
     ):
         raise ValueError("HYV4 Flash fused MC2 requires CANN MegaMoE (enable_fused_mc2=2) with ModelSlim MXFP and EP")
-    if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
-        raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
-    # Synchronous PP can schedule drafts before the previous sampled token
-    # reaches the first stage, leaving fewer query rows than verification logits.
-    if parallel.pipeline_parallel_size > 1 and spec is not None and not vllm_config.scheduler_config.async_scheduling:
-        raise ValueError("HYV4 Flash pipeline parallelism with DFly requires async scheduling")
     if vllm_config.lora_config is not None:
         raise ValueError("HYV4 Flash Ascend does not support LoRA")
     if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:

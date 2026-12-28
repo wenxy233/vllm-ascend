@@ -131,6 +131,8 @@ class HardwareCapability(Enum):
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
     HISPARSE_C8_OVERLAP = auto()
     CROSS_DP_HBM_ENGRAM = auto()
+    # Offload HiSparse FULL decode follower refills via Ascend 950 Triton descriptors and MemFabric URMA.
+    HISPARSE_URMA_PREFETCH = auto()
     # Prepare and reuse the fixed CANN GBSA schedule across supported M3 decode layers.
     # Callers must also check block size, dtype, and uniform query length.
     MINIMAX_M3_GBSA_METADATA_REUSE = auto()
@@ -383,6 +385,9 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Empirical row threshold for passing tuning_config=[0, 0, -1] to W4A8 MoE
+    # GMM2, lifting CANN's extra-workspace cap at the cost of higher activation memory.
+    w4a8_gmm2_tuning_min_rows: int | None = None
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -468,6 +473,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+            w4a8_gmm2_tuning_min_rows=6145,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -602,6 +608,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
+                    HardwareCapability.HISPARSE_URMA_PREFETCH,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
