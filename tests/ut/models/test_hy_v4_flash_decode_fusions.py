@@ -13,6 +13,33 @@ from vllm_ascend.models.hy_v4_flash import ihc
 from vllm_ascend.models.hy_v4_flash import native_model as model
 
 
+@pytest.mark.parametrize("layer_cls", [ihc.FlashHCPreLayer, ihc.FlashHCHeadLayer])
+def test_ihc_eager_optional_hpc_op(layer_cls):
+    layer = object.__new__(layer_cls)
+    torch.nn.Module.__init__(layer)
+    x = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
+    layer.hc_eps = 0.0
+    layer._inverse_rms = lambda flat: torch.ones_like(flat[:, :1])
+    if layer_cls is ihc.FlashHCPreLayer:
+        layer.hc_mult = layer.magnitude = 2
+        layer.hc_fn = lambda flat: (torch.zeros_like(flat),)
+        layer.hc_scale = torch.ones(2)
+        layer.hc_base = torch.zeros(4)
+        expected = (x.mean(1), torch.ones(1, 2))
+    else:
+        layer.hc_head_fn = lambda flat: (torch.zeros_like(flat[:, :2]),)
+        layer.hc_head_scale = torch.ones(1)
+        layer.hc_head_base = torch.zeros(2)
+        expected = x.mean(1)
+
+    torch.testing.assert_close(layer._eager_forward(x), expected)
+    layer.hpc_op = None
+    torch.testing.assert_close(layer._eager_forward(x), expected)
+    legacy = (x.sum(1), torch.zeros(1, 2)) if layer_cls is ihc.FlashHCPreLayer else x.sum(1)
+    layer.hpc_op = lambda _: legacy
+    torch.testing.assert_close(layer._eager_forward(x), legacy)
+
+
 def test_ihc_tail_cpu_preserves_fallback():
     pre = object.__new__(ihc.FlashHCPreLayer)
     pre.fuse_decode_tail = True

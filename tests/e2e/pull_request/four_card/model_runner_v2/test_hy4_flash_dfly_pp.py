@@ -44,6 +44,9 @@ def test_hy4_flash_dfly_pp_generation_and_draft_acceptance():
         max_num_seqs=2,
         max_num_batched_tokens=256,
         enforce_eager=True,
+        # vLLM #77741 decoupled JIT warmup from eager mode. The synthetic
+        # PP prefill/decode warmup can time out in HCCL before generation.
+        kernel_config={"enable_jit_warmup": False},
         disable_log_stats=False,
         engram_config={"cpu_offload": True},
         additional_config={"enable_mlapo": False, "enable_fused_mc2": 0, "enable_flashcomm1": False},

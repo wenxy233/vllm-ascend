@@ -162,10 +162,10 @@ def test_model_head_processor_preserves_options_and_dtype(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "pp,role,last,existing_hook,install",
+    "pp,role,last,existing_hook,wrap_logits",
     [
         (1, "kv_consumer", True, None, True),
-        (1, "kv_consumer", True, Mock(return_value=None), False),
+        (1, "kv_consumer", True, Mock(return_value=None), True),
         (1, None, True, None, False),
         (2, None, False, None, False),
         (2, None, True, None, True),
@@ -175,9 +175,9 @@ def test_model_head_processor_preserves_options_and_dtype(monkeypatch):
     ],
 )
 def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(
-    monkeypatch, pp, role, last, existing_hook, install
+    monkeypatch, pp, role, last, existing_hook, wrap_logits
 ):
-    from vllm_ascend.models.hy_v4_flash.vocab import project_fp32_head
+    from vllm_ascend.models.hy_v4_flash.vocab import FlashLogitsProcessor, project_fp32_head
     from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
 
     head = SimpleNamespace(projection_hook=existing_hook)
@@ -207,7 +207,12 @@ def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(
     )
     target = model.AscendHYV4FlashForCausalLM(vllm_config=config)
     assert target.lm_head is head
-    assert head.projection_hook is (project_fp32_head if install else existing_hook)
+    if wrap_logits:
+        assert isinstance(target.logits_processor, FlashLogitsProcessor)
+    else:
+        assert target.logits_processor is original
+    expected_hook = project_fp32_head if wrap_logits and existing_hook is None else existing_hook
+    assert head.projection_hook is expected_hook
 
 
 @pytest.mark.parametrize("owner", ["head", "processor"])
