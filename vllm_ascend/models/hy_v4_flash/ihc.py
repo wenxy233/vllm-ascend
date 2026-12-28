@@ -227,10 +227,8 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             gates ``[num_tokens, hc]`` consumed by `HYV4HCPostLayer`.
 
         """
-        # TODO: vllm-project/vllm#76801 removed hpc_op. Drop both legacy dispatches
-        # once all supported vLLM versions include that change.
-        if (hpc_op := getattr(self, "hpc_op", None)) is not None:
-            return hpc_op(x)
+        if self.hpc_op is not None:
+            return self.hpc_op(x)
         shape = x.size()  # [num_tokens, hc, d]
         hc = self.hc_mult
         hc_eps = self.hc_eps
@@ -421,8 +419,8 @@ class FlashHCHeadLayer(HYV4HCHeadLayer):
             The merged hidden state ``[num_tokens, d]``.
 
         """
-        if (hpc_op := getattr(self, "hpc_op", None)) is not None:
-            return hpc_op(x)
+        if self.hpc_op is not None:
+            return self.hpc_op(x)
 
         shape, x_dtype = x.size(), x.dtype
 
