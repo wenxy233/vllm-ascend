@@ -71,16 +71,14 @@ class PrefetchedEngramRows:
 
 
 def _supports_pipeline_decode_graph(vllm_config: VllmConfig) -> bool:
-    """Only the dedicated two-stage, single-replica DFly consumer can replay."""
+    """Check target graph support for a dedicated two-stage DFly consumer."""
     spec = vllm_config.speculative_config
     if spec is None or not is_decode_consumer(vllm_config):
         return False
 
-    parallel = vllm_config.parallel_config
-    # PP3+ warmup can synchronize before all deferred receives are posted.
-    topology = (parallel.tensor_parallel_size, parallel.data_parallel_size, parallel.pipeline_parallel_size)
     return (
-        topology == (1, 1, 2)
+        # PP3+ warmup can synchronize before all deferred receives are posted.
+        vllm_config.parallel_config.pipeline_parallel_size == 2
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
         and vllm_config.model_config.quantization == "ascend"
         # DFly resolves a positive draft count. Reserve one query for the sampled token.
