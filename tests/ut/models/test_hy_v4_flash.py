@@ -1387,38 +1387,6 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]
 
 
-@pytest.mark.parametrize("last_stage", [False, True])
-@pytest.mark.parametrize("has_slots", [False, True])
-def test_dfly_pp_rejection_length_source(last_stage, has_slots):
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
-    state = engram.FlashModelState.__new__(engram.FlashModelState)
-    state._decode_optimizations = True
-    state._flash_model = SimpleNamespace(uses_dfly=True)
-    state._flashmla_request_slots = torch.empty(1, dtype=torch.int32) if has_slots else None
-    runner = SimpleNamespace(
-        use_pp=True,
-        vllm_config=SimpleNamespace(num_scheduled_spec_tokens=5),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash")),
-        model_state=state,
-        speculator=object() if last_stage else None,
-        sync_spec_pp_cpu_counts=False,
-        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_np=np.array([106])),
-        num_computed_tokens_cpu=torch.tensor([101]),
-        input_buffers=SimpleNamespace(seq_lens_np=np.zeros(1, dtype=np.int32)),
-        _sync_num_computed_tokens=Mock(),
-    )
-    runner._can_skip_spec_cpu_length_sync = lambda: NPUModelRunner._can_skip_spec_cpu_length_sync(runner)
-    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
-    scheduler = SimpleNamespace(scheduled_cached_reqs=SimpleNamespace(req_ids=["r"]))
-    batch = SimpleNamespace(req_ids=["r"], idx_mapping_np=np.array([0]), num_scheduled_tokens=6)
-    NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
-
-    # After five rejections the host upper bound is safe only with eager recovery.
-    assert runner.input_buffers.seq_lens_np[0] == (112 if has_slots else 107)
-    assert runner._sync_num_computed_tokens.call_count == (0 if has_slots else 1)
-
-
 @pytest.mark.parametrize(
     "decode_optimizations,uses_dfly",
     [
@@ -1458,6 +1426,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         num_reqs=1,
         query_start_loc_cpu=torch.tensor([0, 6]),
         seq_lens_cpu=lengths,
+        seq_lens=torch.tensor([107], dtype=torch.int32),
         block_table_tensor=torch.tensor([[0, 1]]),
         slot_mapping=torch.arange(6),
         is_prefilling=torch.tensor([False]),
@@ -1466,6 +1435,14 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
         None, ["test.attn"], SimpleNamespace(speculative_config=object()), torch.device("cpu")
     )
     meta = builder.build(0, common)
+    skip = decode_optimizations and uses_dfly
+    assert state.can_skip_spec_cpu_length_sync() == skip
+    if skip:
+        batch.num_reqs = 1
+        batch.num_computed_prefill_tokens_np = np.array([100])
+        attention_backend.prepare_eager_lengths({"target": meta}, batch, set())
+        assert meta.flashmla_request_slots is None
+        assert meta.device_seq_lens is common.seq_lens
     cache = torch.zeros(128, 576)
     layer = SimpleNamespace(
         indexer=None,
@@ -1490,8 +1467,18 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     # Query position 101 cannot see row 102, but the following query can.
     torch.testing.assert_close(outputs[0][0], outputs[1][0], rtol=0, atol=0)
     assert not torch.equal(outputs[0][1], outputs[1][1])
-    assert meta.seq_lens == (107,)
-    assert runner._sync_num_computed_tokens.call_count == 2
+    assert meta.seq_lens == ((112,) if skip else (107,))
+    assert runner._sync_num_computed_tokens.call_count == (0 if skip else 2)
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_eager_width_never_waits_for_pending_copy(ready):
+    host = torch.tensor([107]) if ready else None  # A pending buffer must never be read.
+    event = SimpleNamespace(query=lambda: ready)
+    meta = SimpleNamespace(seq_lens=(112,), eager_width_hint=(host, event))
+    attention_backend._resolve_eager_width(meta)
+    assert meta.seq_lens == ((107,) if ready else (112,))
+    assert meta.eager_width_hint is None
 
 
 @pytest.mark.parametrize(
@@ -2036,6 +2023,19 @@ def test_int8_storage_loads_group_scales_and_matches_cpu_lookup(monkeypatch):
     expected = codes[torch.tensor([2, 0, 1])].float().view(3, 2, 2) * scales[torch.tensor([2, 0, 1]), :, None]
     expected[1] = 0
     torch.testing.assert_close(embedding.prefetch_rows(hashes), expected.view(3, 1, 4), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+def test_pp_dfly_uses_device_lengths_without_request_slots(monkeypatch, role):
+    monkeypatch.setattr(engram.AscendModelState, "__init__", lambda *_: None)
+    monkeypatch.setattr(engram.flash_config, "is_950", lambda: True)
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    model = SimpleNamespace(model=SimpleNamespace(pipeline_parallel=True, uses_dfly=True), token_lookback_depth=0)
+    state = engram.FlashModelState(config, model, None, SimpleNamespace(type="npu"))
+    assert state.can_skip_spec_cpu_length_sync()
 
 
 @pytest.mark.parametrize("slots,use_uva", [((0, 1), False), ((2, 3), True), ((1, 3), False)])
